@@ -509,8 +509,12 @@ def SelfSource(tap):
     The full URL is given in the tag UniformResourceIdentifier but you need
     to unescape ampersands and angle brackets to re-use it.
     Query was: %s
-    Query Store Link: https://querystore.vamdc.eu/GetUUIDByToken?queryToken=%s
-    </Comments>""" % (escape(tap.query), tap.token) )
+    Query Store Link: https://querystore.vamdc.eu/GetUUIDByToken?queryToken=%s%s
+    </Comments>""" % (escape(tap.query), tap.token,
+                      # optional text added by the node's setupResults()
+                      # (e.g. the data validity period for AsOfDate)
+                      "\n    " + escape(tap.selfsource_comments)
+                      if getattr(tap, 'selfsource_comments', None) else "") )
     result.append('<Year>%s</Year>'%now.year)
     result.append('<Category>database</Category>')
     result.append('<UniformResourceIdentifier>')
