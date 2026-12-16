@@ -70,9 +70,13 @@ def tapServerError(request=None, status=500, errmsg=''):
 
 def getBaseURL(request):
     return getattr(settings, 'DEPLOY_URL', None) or \
-        'http://' + request.get_host() + request.path.split('/tap',1)[0] + '/tap/'
+        request.scheme + '://' + request.get_host() + request.path.split('/tap',1)[0] + '/tap/'
 
 def getFormatLastModified(lastmodified):
+    # an aware datetime (e.g. from the database with USE_TZ) already knows
+    # its time zone: mktime() would read its fields as local time
+    if isinstance(lastmodified, datetime.datetime) and lastmodified.tzinfo is not None:
+        return http_date(lastmodified.timestamp())
     return http_date(time.mktime(lastmodified.timetuple()))
 
 
@@ -161,6 +165,7 @@ class TAPQUERY(object):
                 self.requestables.add('molecules')
                 self.requestables.add('moleculestates')
             if 'processes' in self.requestables:
+                self.requestables.add('radiativecrosssections')
                 self.requestables.add('radiativetransitions')
                 self.requestables.add('nonradiativetransitions')
                 self.requestables.add('collisions')
@@ -192,7 +197,9 @@ def addHeaders(headers,request,response):
 
     headlist_asString=''
     for h in HEADS:
-        if h in headers:
+        # a None value means "not applicable" (e.g. TRUNCATED when the result
+        # is complete): no header, rather than the string "None"
+        if h in headers and headers[h] is not None:
             response['VAMDC-'+h] = '%s'%headers[h]
             headlist_asString += 'VAMDC-'+h+', '
 
@@ -323,7 +330,12 @@ def sync(request):
             return
 
     log.debug('Generator set up, handing it to HttpResponse.')
-    response=StreamingHttpResponse(safe_generator(),content_type='text/xml')
+    # VAMDC-TAP: XSAMS documents are served as application/x-xsams+xml
+    if str(tap.format).lower() == 'xsams':
+        content_type = 'application/x-xsams+xml'
+    else:
+        content_type = 'text/xml'
+    response=StreamingHttpResponse(safe_generator(),content_type=content_type)
     response['Content-Disposition'] = 'attachment; filename=%s-%s.%s'%(NODEID,
         datetime.datetime.now().isoformat(), tap.format)
 
