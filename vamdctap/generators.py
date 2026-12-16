@@ -80,6 +80,17 @@ def makeloop(keyword, G, *args):
                 olist[k].append("")
     return olist
 
+def wrapList(values, width=10):
+    """Text of a whitespace-separated list, `width` values on each line (0: a
+    single line). Lists of thousands of values on one line are valid, but no
+    viewer shows them well."""
+    values = [str(v) for v in values]
+    width = int(width or 0)
+    if not width or len(values) <= width:
+        return " ".join(values)
+    return "\n" + "\n".join(" ".join(values[i:i + width]) for i in range(0, len(values), width)) + "\n"
+
+
 def GetValue(returnable_key, **kwargs):
     """
     the function that gets a value out of the query set, using the global name
@@ -1108,37 +1119,43 @@ def XsamsMSBuild(MoleculeState):
         # the decay attr is a string, either: 'total', 'totalRadiative' or 'totalNonRadiative'
         yield makeDataType('LifeTime','MoleculeStateLifeTime', G, extraAttrs={'decay':G('MoleculeStateLifeTimeDecay')})
     if hasattr(MoleculeState, "Parameters"):
+        # Each Parameter is one XSAMS Parameters element with one value, one set of vectors
+        # or one matrix. Keywords: MoleculeStateParameter... of the VAMDC dictionary;
+        # MoleculeStateParametersName is the Name element, which the dictionary lacks.
         for Parameter in makeiter(MoleculeState.Parameters):
             cont, ret = checkXML(Parameter)
             if cont:
                 yield ret
                 continue
             GP = lambda name: GetValue(name, Parameter=Parameter)
-            yield makePrimaryType("Parameters","MoleculeStateParameters", GP)
-            if GP("MoleculeStateParametersValueData"):
-                yield makeDataType("ValueData", "MoleculeStateParametersValueData", GP)
-            if GP("MoleculeStateParametersVectorData"):
-                yield makePrimaryType("VectorData", "MoleculeStateParametersVectorData", GP, extraAttr={"units":GP("MoleculeStateParametersVectorUnits")})
-                if hasattr(Parameter, "Vector"):
-                    for VectorValue in makeiter(Parameter.Vector):
-                        GPV = lambda name: GetValue(name, VectorValue)
-                        yield makePrimaryType("Vector", "MoleculeStateParameterVector", GPV,
-                                              extraAttr={"ref":GPV("MoleculeStateParameterVectorRef"),
-                                                         "x3":GPV("MoleculeStateParameterVectorX3"),
-                                                         "y3":GPV("MoleculeStateParameterVectorY3"),
-                                                         "z3":GPV("MoleculeStateParameterVectorZ3")})
-                        yield "</Vector>"
-                yield "</VectorData>"
-            if GP("MoleculeStateParametersMatrixData"):
-                yield makePrimaryType("MatrixData", "MoleculeStateParametersMatrixData", GP,
-                                      extraAttr={"units":GP("MoleculeStateParametersMatrixUnits"),
-                                                 "nrows":GPV("MoleculeStateParametersMatrixNrows"),
-                                                 "ncols":GP("MoleculeStateParametersMatrixNcols"),
-                                                 "form":GP("MoleculeStateParametersMatrixForm"),
-                                                 "values":GP("MoleculeStateParametersMatrixValues")})
-                yield "<RowRefs>%s</RowRefs>" % GP("MoleculeStateParametersMatrixDataRowRefs") # space-separated list of strings
-                yield "<ColRefs>%s</ColRefs>" % GP("MoleculeStateParametersMatrixDataColRefs") # space-separated list of strings
-                yield "<Matrix>%s</Matrix>" % GP("MoleculeStateParametersMatrixDataMatrix") # space-separated list of strings
+            yield makePrimaryType("Parameters", "MoleculeStateParameters", GP)
+            yield makeOptionalTag("Name", "MoleculeStateParametersName", GP)
+            if GP("MoleculeStateParameterValueData"):
+                yield makeDataType("ValueData", "MoleculeStateParameterValueData", GP)
+            elif hasattr(Parameter, "Vector"):
+                yield makePrimaryType("VectorsData", "MoleculeStateParameterVectorData", GP,
+                                      extraAttr={"units":GP("MoleculeStateParameterVectorDataUnits") or "unitless"})
+                for VectorValue in makeiter(Parameter.Vector):
+                    GPV = lambda name: GetValue(name, VectorValue=VectorValue)
+                    yield makePrimaryType("Vector", "MoleculeStateParameterVector", GPV,
+                                          extraAttr={"ref":GPV("MoleculeStateParameterVectorRef"),
+                                                     "x3":GPV("MoleculeStateParameterVectorX3"),
+                                                     "y3":GPV("MoleculeStateParameterVectorY3"),
+                                                     "z3":GPV("MoleculeStateParameterVectorZ3")})
+                    yield "</Vector>"
+                yield "</VectorsData>"
+            elif GP("MoleculeStateParameterMatrix"):
+                yield makePrimaryType("MatrixData", "MoleculeStateParameterMatrix", GP,
+                                      extraAttr={"units":GP("MoleculeStateParameterMatrixUnits") or "unitless",
+                                                 "nrows":GP("MoleculeStateParameterMatrixNrows"),
+                                                 "ncols":GP("MoleculeStateParameterMatrixNcols"),
+                                                 "form":GP("MoleculeStateParameterMatrixForm"),
+                                                 "values":GP("MoleculeStateParameterMatrixValues")})
+                # whitespace-separated lists; a line for each row of the matrix
+                for tag, key, width in (("RowRefs", "RowRefs", 10), ("ColRefs", "ColRefs", 0),
+                                        ("Matrix", "", GP("MoleculeStateParameterMatrixNcols"))):
+                    yield "<%s>%s</%s>" % (tag, escape(wrapList(
+                        makeiter(GP("MoleculeStateParameterMatrix" + key)), width)), tag)
                 yield "</MatrixData>"
             yield "</Parameters>"
     yield '  </MolecularStateCharacterisation>\n'
