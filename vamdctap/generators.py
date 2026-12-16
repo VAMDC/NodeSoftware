@@ -1498,45 +1498,41 @@ def XsamsRadTrans(RadTrans):
 
 def makeDataSeriesType(tagname, keyword, G):
     """
-    Creates the dataseries type
+    Creates the dataseries type: a list of values, or a linear sequence, or the
+    name of a file (one of them, in this order), then the accuracy.
     """
     result=[]
     dic = {}
-    xpara = G("%sParameter" % keyword)
+    # the "parameter" attribute names the quantity: keyword ...Name of the VAMDC
+    # dictionary (...Parameter was used here before)
+    xpara = G("%sName" % keyword) or G("%sParameter" % keyword)
     if xpara:
-        dic["parameter"] = "%sParameter" % keyword
+        dic["parameter"] = xpara
     xunits = G("%sUnit" % keyword)
     if xunits:
         dic["units"] = xunits
-    xid = G("%sID" % keyword)
-    if xid:
-        dic["id"] = "%s-%s" % (NODEID, xid)
     result.append(makePrimaryType("%s" % tagname, "%s" % keyword, G, extraAttr=dic))
 
     dlist = makeiter(G("%s" % keyword))
-    if dlist:
-        result.append("<DataList count='%s'>%s</DataList>" % (G("%sN" % keyword), " ".join(str(d) for d in dlist)))
-
-    csec = G("%sLinearA0" % keyword) and G("%sLinearA1" % keyword)
-    if csec:
-        dic = {"initial":G("%sLinearInitial" % keyword), "increment":G("%sLinearIncrement" % keyword)}
-        nx = G("%sLinearCount" % keyword)
-        if nx:
-            dic["count"] = nx
-        xunits = G("%sLinearUnits" % keyword)
-        if xunits:
-            dic["units"] = xunits
-        result.append(makePrimaryType("LinearSequence", "%sLinear" % keyword, G, extraAttr=dic))
-        result.append("</LinearSequence>")
+    # GetValue returns a zero as the (true) string '0' or '0.0'
+    initial, increment = G("%sLinearInitial" % keyword), G("%sLinearIncrement" % keyword)
     dfile = G("%sDataFile" % keyword)
-    if dfile:
-        result.append("<DataFile>%s</DataFile>" % dfile)
+    if dlist:
+        result.append("<DataList count='%s'>%s</DataList>" % (
+            G("%sN" % keyword) or len(dlist), wrapList(dlist)))
+    elif initial and increment:
+        result.append('<LinearSequence count="%s" initial="%s" increment="%s"/>' % (
+            G("%sLinearCount" % keyword), initial, increment))
+    elif dfile:
+        result.append("<DataFile>%s</DataFile>" % escape(str(dfile)))
+
     elist = makeiter(G("%sErrorList" % keyword))
-    if elist:
-        result.append("<ErrorList n='%s' units='%s'>%s</ErrorList>" % (G("%sErrorListN" % keyword), G("%sErrorListUnits" % keyword), " ".join(str(e) for e in elist)))
     err = G("%sError" % keyword)
-    if err:
-        result.append("<Error>%s</Error>" % err)
+    if elist:
+        result.append("<Accuracy><ErrorList count='%s'>%s</ErrorList></Accuracy>" % (
+            len(elist), " ".join(str(e) for e in elist)))
+    elif err:
+        result.append("<Accuracy><ErrorValue>%s</ErrorValue></Accuracy>" % err)
 
     result.append("</%s>" % tagname)
     return ''.join(result)
@@ -1599,15 +1595,16 @@ def XsamsRadCross(RadCross):
             yield "</Species>"
 
         # Note - XSAMS dictates a list of BandAssignments here; but this is probably unlikely to
-        # be used; so for simplicity we only assume one band assignment here.
+        # be used; so for simplicity we only assume one band assignment here (none without data).
 
-        yield makePrimaryType("BandAssignment", "CrossSectionBand", G, extraAttr={"name":G("CrossSectionBandName")})
+        modes = makeiter(getattr(RadCros, "BandModes", None))
+        if modes or G("CrossSectionBandName") or G("CrossSectionBandCentre") or G("CrossSectionBandWidth"):
+            yield makePrimaryType("BandAssignment", "CrossSectionBand", G, extraAttr={"name":G("CrossSectionBandName")})
 
-        yield makeDataType("BandCentre", "CrossSectionBandCentre", G)
-        yield makeDataType("BandWidth", "CrossSectionBandWidth", G)
+            yield makeDataType("BandCentre", "CrossSectionBandCentre", G)
+            yield makeDataType("BandWidth", "CrossSectionBandWidth", G)
 
-        if hasattr(RadCros, "Modes"):
-            for BandMode in RadCros.BandModes:
+            for BandMode in modes:
 
                 cont, ret = checkXML(BandMode)
                 if cont:
@@ -1617,13 +1614,15 @@ def XsamsRadCross(RadCross):
                 GM = lambda name: GetValue(name, BandMode=BandMode)
                 yield makePrimaryType("Modes", "CrossSectionBandMode", GM, extraAttr={"name":GM("CrossSectionBandModeName")})
 
-                for deltav, modeid in makeloop("CrossSectionBandMode", GM, "DeltaV", "DeltaVModeID"):
+                deltavs = makeiter(GM("CrossSectionBandModeDeltaV"))
+                modeids = makeiter(GM("CrossSectionBandModeDeltaVID")) or [None] * len(deltavs)
+                for deltav, modeid in zip(deltavs, modeids):
                     if modeid:
-                        yield "<DeltaV modeID=V%s-%s>%s</DeltaV>" % (deltav, NODEID, modeid)
+                        yield '<DeltaV modeID="V%s-%s">%s</DeltaV>' % (NODEID, modeid, deltav)
                     else:
                         yield "<DeltaV>%s</DeltaV>" % deltav
                 yield "</Modes>"
-        yield "</BandAssignment>"
+            yield "</BandAssignment>"
         yield "</AbsorptionCrossSection>"
 
 
