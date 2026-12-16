@@ -954,11 +954,25 @@ def XsamsMCSBuild(Molecule):
 
     yield makePartitionfunc("MoleculePartitionFunction", G)
 
-    cont, ret = checkXML(G("MoleculeStructure"), 'CML')
-    if cont:
-        yield '<MoleculeStructure>\n'
-        yield ret
-        yield '</MoleculeStructure>\n'
+    structures = G("MoleculeStructure")
+    if not isinstance(structures, (list, tuple)):
+        # a single object with a CML() method (the original NodeSoftware
+        # behaviour); a missing returnable comes back as a string
+        structures = [structures] if hasattr(structures, 'CML') else []
+    for structure in structures:
+        # several structures (one per electronic state) are allowed by XSAMS:
+        # each one may carry electronicStateRef, methodRef and SourceRefs
+        cont, ret = checkXML(structure, 'CML')
+        if cont:
+            attrs = ''
+            method = getattr(structure, 'methodRef', None)
+            state = getattr(structure, 'electronicStateRef', None)
+            if method: attrs += ' methodRef="M%s-%s"' % (NODEID, method)
+            if state: attrs += ' electronicStateRef="S%s-%s"' % (NODEID, state)
+            yield '<MoleculeStructure%s>' % attrs
+            yield makeSourceRefs(getattr(structure, 'SourceRefs', None))
+            yield ret
+            yield '</MoleculeStructure>\n'
 
     cont, ret = checkXML(G('NormalModes'))
     if cont:
@@ -2068,6 +2082,8 @@ def Xsams(tap, HeaderInfo=None, Sources=None, Methods=None, Functions=None,
         for Molecule in Molecules:
             Molecule.States = []
             Molecule.NormalModes = []
+            # structures refer to the states (electronicStateRef)
+            Molecule.MoleculeStructures = []
 
     if not requestables or 'sources' in requestables:
         log.debug('Working on Sources.')
