@@ -196,7 +196,7 @@ def makePartitionfunc(keyword, G):
         unit = makeiter(unit,Npf)
 
     string = ''
-    for i in xrange(Npf):
+    for i in range(Npf):
         string += '<PartitionFunction>'
         if len(comments)>i and comments[i]: string += '<Comments>%s</Comments>' % comments[i]
         string += '<T units="%s"><DataList>' % (unit[i] if (len(unit)>i and unit[i]) else 'K')
@@ -938,7 +938,8 @@ def XsamsMCSBuild(Molecule):
     yield '<InChIKey>%s</InChIKey>\n' % G("MoleculeInChIKey")
     yield makeReferencedTextType('CASRegistryNumber','MoleculeCASRegistryNumber',G)
     yield makeOptionalTag('CNPIGroup','MoleculeCNPIGroup',G)
-    yield '<VAMDCSpeciesID>%s</VAMDCSpeciesID>\n' % G("MoleculeVAMDCSpeciesID")
+    # optional in XSAMS: omitted rather than empty when the node has none
+    yield makeOptionalTag('VAMDCSpeciesID','MoleculeVAMDCSpeciesID',G)
 
     yield makePartitionfunc("MoleculePartitionFunction", G)
 
@@ -1565,7 +1566,7 @@ def XsamsRadCross(RadCross):
             dic["groupLabel"] = "%s" % group
 
         yield makePrimaryType("AbsorptionCrossSection", "CrossSection", G, extraAttr=dic)
-        yield "<Description>%s</Description>" % G("CrossSectionDescription")
+        yield makeOptionalTag("Description", "CrossSectionDescription", G)
 
         yield makeDataSeriesType("X", "CrossSectionX", G)
         yield makeDataSeriesType("Y", "CrossSectionY", G)
@@ -1998,7 +1999,7 @@ def XsamsMethods(Methods):
 
         yield makeSourceRefs( G('MethodSourceRef') )
         yield """<Category>%s</Category>\n<Description>%s</Description>\n"""\
-             % (G('MethodCategory'), G('MethodDescription'))
+             % (G('MethodCategory'), escape(str(G('MethodDescription'))))
         yield '</Method>\n'
     yield '</Methods>\n'
 
