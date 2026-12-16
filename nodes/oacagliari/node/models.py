@@ -7,41 +7,184 @@
 # Also note: You'll have to insert the output of 'django-admin.py sqlcustom [appname]'
 # into your database.
 
+import ast  # literal_eval: stored values are data, never code
 from django.db import models
+from django.db.models import Q
+from django.utils import timezone
 from decimal import *
+from . import commonfunctions as cf
+from hashlib import md5
 import re
 
-import dictionaries
+from . import dictionaries
 
 from vamdctap.bibtextools import *
 from vamdctap.generators import makeSourceRefs
+import os
+if os.getenv('ENV_USER_TZ', None):
+    TIME_ZONE = os.getenv('ENV_USER_TZ') # changed to UTC
+
+class ZeroPointMolecularStateClass():
+    #object used for dissociation limit of ElectronicStates 
+    def __init__(self, molecularspeciesID):
+        #There are only one dissociation limit ElectronicStates for each MolecularSpecies
+        #used the prefix Z to avoid collision with other ID  
+        self.state_id = "Z" + str(molecularspeciesID)
+        self.total_energy = 0
+        self.description = "Dissociation limit"
+        self.stateauxillary = 1
+
+#------------------------------------------------------------
+# Validity of the data in time
+#
+# Data are never deleted from the database. Wrong data are marked as
+# expired (time_exp), whether they are replaced by new data or not. A query
+# must return only the data that are active at the time of the query, unless
+# it asks with AsOfDate for the data that were active at a past instant (or
+# in a past period): this is what makes old queries reproducible, as required
+# by VAMDC. All times are stored in UTC.
+#------------------------------------------------------------
+
+class TimeWindow(object):
+    """Period [start, end] for which data are requested.
+
+    A row is active in the window if it had been inserted by the end of the
+    window (time_stamp <= end) and had not expired before its start
+    (time_exp is null or time_exp >= start). start == end is a snapshot at
+    that instant; the default is a snapshot at the current instant.
+    """
+    def __init__(self, start=None, end=None):
+        self.end = end or timezone.now()
+        self.start = start or self.end
+        self.memo = {}  # see once()
+
+    def is_snapshot(self):
+        return self.start == self.end
+
+    def once(self, key, compute):
+        """compute() at the first call with this key, then the same result: for what a query
+        needs again and again (the references of a functional, the geometry of a task...).
+        A window lives as long as the query it belongs to."""
+        if key not in self.memo:
+            self.memo[key] = compute()
+        return self.memo[key]
 
 
-#def returnXMLSource(SourcesIDs, NodeName):
-#    SourceTypePrefix = u"B"
-#    CompletePrefix = SourceTypePrefix + NodeName + u"-"
-#    result = u""
-#    for s in SourcesIDs:
-#        result += u"<SourceRef>" + CompletePrefix + str(s) + u"</SourceRef>"
-#    if len(result)>0: result += u"\n"
-#    return result
+def active_filter(model, window, prefix=""):
+    """Q object selecting the rows of `model` active in `window`.
+
+    Only the time_stamp/time_exp columns that the model actually has are
+    used. `prefix` allows filtering on a related model ("task__", ...).
+    A null time_stamp (legacy rows) counts as "always present".
+    """
+    names = {f.name for f in model._meta.concrete_fields}
+    q = Q()
+    if "time_stamp" in names:
+        q &= Q(**{prefix + "time_stamp__isnull": True}) | Q(**{prefix + "time_stamp__lte": window.end})
+    if "time_exp" in names:
+        q &= Q(**{prefix + "time_exp__isnull": True}) | Q(**{prefix + "time_exp__gte": window.start})
+    return q
 
 
+# Publication (access model, qchitool ACCESS-MODEL-SPEC.md, Dec 2026): only
+# public tasks (and what derives from them) are returned. A task is public in
+# the periods of its task_publications rows; with AsOfDate the answer uses the
+# periods of that date, so a past answer is reproduced whatever was published
+# or withdrawn later.
+class TaskPublications(models.Model):
+    publication_id = models.AutoField(primary_key=True)
+    task = models.ForeignKey('Tasks', on_delete=models.DO_NOTHING, related_name='publications')
+    public_from = models.DateTimeField()
+    public_to = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'task_publications'
+        managed = False
+
+
+def public_task_ids(window):
+    """Subquery: ids of the tasks public in `window` (some time in it)."""
+    return (TaskPublications.objects.filter(public_from__lte=window.end)
+            .filter(Q(public_to__isnull=True) | Q(public_to__gte=window.start)).values('task_id'))
+
+
+def public_filter(window, prefix=""):
+    """Q selecting the rows whose task (through `prefix`, e.g. "task__";
+    "" for Tasks itself) is public in `window`."""
+    return Q(**{(prefix + 'task_id__in') if prefix else 'pk__in': public_task_ids(window)})
+
+
+def active(queryset, window=None):
+    """Restrict `queryset` to the rows active in `window` (default: now)."""
+    return queryset.filter(active_filter(queryset.model, window or TimeWindow()))
+
+
+def geometry_of(task, window):
+    """The geometry of a task active in `window`, or None."""
+    return window.once(('geometry', task.pk), lambda: active(Geometries.objects.filter(task=task), window).first())
+
+
+def active_bibliographies(through_model, owner_field, owner, window=None):
+    """Bibliographies linked to `owner` through `through_model`, keeping only
+    the links and the bibliography entries active in `window`."""
+    links = active(through_model.objects.filter(**{owner_field: owner}), window)
+    return active(Bibliography.objects.filter(pk__in=links.values("bibliography")), window)
+
+
+class GenericModelNotExpiredManager(models.Manager):
+    """Manager returning only the rows active at the current instant.
+
+    It used to define get_query_set(), the name used by Django <= 1.5, which
+    newer Django versions never call: it silently returned expired rows too.
+    """
+    def get_queryset(self):
+        return active(super().get_queryset())
 
 class Author(object):
     def __init__(self, Name, Address):
         self.Name = Name
         self.Address = Address
 
+    def __str__(self):
+        return self.Name
+
+# BibTeX entry type -> XSAMS 1.0 Source Category
+BIBTEX_TO_XSAMS_CATEGORY = {
+    "article": "journal",
+    "book": "book", "inbook": "book", "incollection": "book", "booklet": "book",
+    "inproceedings": "proceedings", "proceedings": "proceedings", "conference": "proceedings",
+    "phdthesis": "thesis", "mastersthesis": "thesis", "thesis": "thesis",
+    "techreport": "report", "manual": "report", "misc": "report", "software": "report",
+    "online": "report", "electronic": "report",
+    "unpublished": "preprint",
+}
+
+def _bare_doi(doi):
+    """A DOI without the resolver prefix (XSAMS wants the bare DOI), or None."""
+    doi = (doi or "").strip()
+    doi = re.sub(r"^(https?://(dx\.)?doi\.org/|doi:)", "", doi, flags=re.I)
+    return doi or None
+
+
 class BibRef(object):
     # simple dummy object to define a Method 
-    def __init__(self, SourceID, Category, SourceName, Year, Authors, Title):
+    def __init__(self, SourceID, Category, SourceName, Year, Authors, Title,
+                 Volume=None, PageBegin=None, PageEnd=None, DOI=None, URI=None, ArticleNumber=None):
         self.SourceID = SourceID
         self.Category = Category
         self.SourceName = SourceName
         self.Year = Year
         self.Authors = Authors
         self.Title = Title
+        # optional XSAMS Source elements (None omits them)
+        self.Volume = Volume
+        self.PageBegin = PageBegin
+        self.PageEnd = PageEnd
+        self.DOI = DOI
+        self.URI = URI
+        self.ArticleNumber = ArticleNumber
+    def author_list(self):
+        return [author.Name for author in self.Authors]
 
 class Method(object):
     # simple dummy object to define a Method 
@@ -49,26 +192,27 @@ class Method(object):
         self.id = mid
         self.category = 'theory'
         self.description, tmpbib = description
-        self.Sources = []
-        for bib in tmpbib:
-            if bib.bibtex:
-                if not (bib in Sources):
-                    self.Sources.append(bib)
-        self.SourcesRef = [b.pk for b in self.Sources]
+        # all of them, also those already among the Sources of the document: the method
+        # must refer to each (whoever collects the Sources skips the repeated ones)
+        self.Sources = list(tmpbib)
+        self.SourcesRef = [b.SourceID for b in self.Sources]
                     
         
-class NormalMode(models.Model):
+class NormalMode(object):
+    # plain in-memory container used to build the XSAMS output (like Method,
+    # BibRef, ...): it is not a database table, so it is not a models.Model
     def __init__(self, normalmode_id, frequency, intensity, sym_type, displacementvectors, electronicstate, elements, Methods, SourceRefs): 
         #electronicStateRef 
         self.pointgroupsymmetry = sym_type
         self.normalmodeidtype = normalmode_id #NormalModeIDType, defining unique identifier for this mode, to be referenced
-        self.HarmonicFrequency = str(frequency * Decimal('29979.2458'))
+        self.HarmonicFrequency = str(frequency * float('29979.2458'))
+        self.frequency = frequency
         self.intensity = intensity
         self.electronicstate = electronicstate
         self.NormalModesMethod = Methods
         self.NormalModesSourceRef = SourceRefs
         if displacementvectors: 
-            self.displacementvectors = eval(displacementvectors)
+            self.displacementvectors = ast.literal_eval(displacementvectors)
             self.displacementvectorsx = []
             self.displacementvectorsy = []
             self.displacementvectorsz = []
@@ -90,7 +234,7 @@ class NormalMode(models.Model):
         result += '>\n'
         #result += returnXMLSource(RefSource, NodeName)
         result += '<HarmonicFrequency>\n'
-        result += '<Value units="MHz">' + str(self.harmonicfrequency * Decimal('29979.2458')) + '</Value>\n'
+        result += '<Value units="MHz">' + str(self.frequency * float('29979.2458')) + '</Value>\n'
         #result += '<Accuracy>1</Accuracy>\n'
         result += '</HarmonicFrequency>\n'
         result += '<Intensity>\n'
@@ -122,33 +266,147 @@ class MolecularChemicalSpecies():
     def CML(self):
         return self.moleculestructure.replace("<molecule>", "").replace("</molecule>", "").replace("atom ", "cml:atom ").replace("atomA", "cml:atomA").replace("bond", "cml:bond")
 
+CML_NS = 'http://www.xml-cml.org/schema'
+
+
+def cml_arrays(geometry):
+    """The atomArray and bondArray of a stored CML geometry, as XSAMS wants
+    them inside MoleculeStructure: elements in the "cml" namespace (prefix
+    declared on the XSAMSData root), without the <molecule> wrapper and the
+    XML declaration. Atom ids (a1, a2, ...) are kept: the DisplacementVectors
+    of the normal modes refer to them."""
+    import xml.etree.ElementTree as ET
+    from xml.sax.saxutils import quoteattr
+    root = ET.fromstring(geometry.strip().encode('utf-8'))
+    local = lambda tag: tag.rsplit('}', 1)[-1]
+    out = []
+    for array in root.iter():
+        if local(array.tag) not in ('atomArray', 'bondArray'):
+            continue
+        name = local(array.tag)
+        out.append('<cml:%s>' % name)
+        for item in array:
+            attrs = ''.join(' %s=%s' % (k, quoteattr(v)) for k, v in item.attrib.items()
+                            if not k.startswith('{'))
+            out.append('<cml:%s%s/>' % (local(item.tag), attrs))
+        out.append('</cml:%s>' % name)
+    return ''.join(out)
+
+
+class MoleculeStructure(object):
+    """In-memory container for one XSAMS MoleculeStructure: the geometry of
+    one electronic state (XSAMS allows one MoleculeStructure per state,
+    linked by electronicStateRef)."""
+    def __init__(self, state_id, method, source_refs, geometry):
+        self.electronicStateRef = state_id
+        self.methodRef = method
+        self.SourceRefs = source_refs
+        self.geometry = geometry
+
+    def CML(self):
+        return cml_arrays(self.geometry)
+
+
+class Reftype(models.Model):
+    type_id = models.AutoField(primary_key=True)
+    description = models.CharField(max_length = 200,blank=True)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    comments = models.TextField(blank=True)
+    class Meta:
+        db_table = 'reftype'
+    def __str__(self):
+        if self.description:
+            return self.description
+        else:
+            return "NO DESCRIPTION"
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+
+class PublicationSeries(models.Model):
+    series_id = models.AutoField(primary_key=True)
+    name = models.CharField(max_length = 200, blank=True)
+    shortname = models.TextField(max_length = 200, blank=True)
+    comments = models.TextField(blank=True)
+    class Meta:
+        db_table = 'publicationseries'
+
+class Authors(models.Model):
+    author_id = models.AutoField(primary_key=True)
+    name = models.CharField(max_length = 200, blank=True)
+    address = models.TextField(blank=True)
+    email = models.EmailField(blank=True, verbose_name = "e-mail")
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    comments = models.TextField(blank=True)
+    class Meta:
+        db_table = 'authors'
+    def __str__(self):
+        return self.name
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+
+class Editors(models.Model):
+    editor_id = models.AutoField(primary_key=True)
+    name = models.CharField(max_length = 45, blank=True)
+    address = models.TextField(blank=True)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    comments = models.TextField(blank=True)
+    class Meta:
+        db_table = 'editors'
+    def __str__(self):
+        return self.name
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+
+class Publishers(models.Model):
+    publisher_id = models.AutoField(primary_key=True)
+    name = models.CharField(max_length = 200, blank=True)
+    address = models.TextField(blank=True)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    comments = models.TextField(blank=True)
+    class Meta:
+        db_table = 'publishers'
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
 
 class Bibliography(models.Model):
     bib_id = models.AutoField(primary_key=True)
-    #type = models.ForeignKey(Reftype)
-    #series = models.ForeignKey(PublicationSeries)
-    #authors = models.ManyToManyField(Authors) # , through = "AuthorGroups"
-    #editors = models.ManyToManyField(Editors) # , through = "EditorsGroups"
-    #publisher = models.ForeignKey(Publishers)
-    #title = models.TextField(blank=True)
-    #volume = models.IntegerField(null=True, blank=True)
-    #doi = models.TextField(blank=True)
-    #page_begin = models.CharField(max_length = 45, blank=True)
-    #page_end = models.CharField(max_length = 45,blank=True)
-    #uri = models.TextField(blank=True)
-    #city = models.CharField(max_length = 45, blank=True)
-    #version = models.CharField(max_length = 45, blank=True)
-    #source_name = models.TextField(blank=True)
-    #date = models.DateField(null=True, blank=True)
-    #reference = models.TextField(blank=True)
+    type = models.ForeignKey(Reftype, on_delete = models.CASCADE)
+    series = models.ForeignKey(PublicationSeries, on_delete = models.CASCADE)
+    authors = models.ManyToManyField(Authors,
+        through='BibliographyAuthors',
+        through_fields=('bibliography', 'authors'),
+    )
+    editors = models.ManyToManyField(Editors,
+        through='BibliographyEditors',
+        through_fields=('bibliography', 'editors'),
+    )
+    publisher = models.ForeignKey(Publishers, on_delete = models.CASCADE)
+    title = models.TextField(blank=True)
+    volume = models.IntegerField(null=True, blank=True)
+    doi = models.CharField(max_length=200, blank=True)
+    page_begin = models.CharField(max_length=45, blank=True)
+    page_end = models.CharField(max_length=45, blank=True)
+    uri = models.TextField(blank=True)
+    year = models.TextField(max_length = 4, null=True, blank=True)
+    month = models.TextField(max_length = 2, null=True, blank=True)
+    reference = models.TextField(blank=True)
     bibtex = models.TextField(blank=True)
     time_stamp = models.DateTimeField(null=True, blank=True)
-    qual_index = models.IntegerField(null=True, blank=True)
     comments = models.TextField(blank=True)
+
     class Meta:
-        db_table = u'bibliography'
-    def __unicode__(self):
-        return self.title + str(self.authors.all())
+        db_table = 'bibliography'
+    def authorlist(self):
+        result = ""
+        for a in self.authors.all():
+            result += a.name + "; "
+        return result
+    def __str__(self):
+        return self.title + self.authorlist()
     def XML(self):
         """
         This function replace the source ID with the database ID Bibliography record
@@ -158,113 +416,91 @@ class Bibliography(models.Model):
         except: NODEID = 'PleaseFillTheNodeID'
         if self.bibtex:
             r = r"sourceID=\"B"+ NODEID + r"-.*\""
-            newidvalue = u'sourceID="B'+ NODEID + u"-" + str(self.bib_id) + u'"'
+            newidvalue = 'sourceID="B'+ NODEID + "-" + str(self.bib_id) + '"'
             result = re.sub(r, newidvalue,  BibTeX2XML( self.bibtex ))
-            return unicode(result)
-    #def XML(self):
-    #    """
-    #    This function return the hard XML code by the function BibTeX2XML
-    #    """
-    #    if self.bibtex:
-    #        return BibTeX2XML( self.bibtex )
+            return str(result)
     def bibtextoref(self):
         if self.bibtex:
             from pybtex.database.input import bibtex
             parser = bibtex.Parser()
-            bib_data = parser.parse_stream(self.bibtex)
-            if "title" in bib_data.entries[bib_data.entries.keys(0)].fields:
-                tmp_title = bib_data.entries[bib_data.entries.keys(0)].fields['title']
+            bib_data = parser.parse_stream(StringIO(self.bibtex))
+            first_key = list(bib_data.entries.keys())[0]
+            bib_fields = bib_data.entries[first_key].fields
+            bib_persons = bib_data.entries[first_key].persons
+            # XSAMS 1.0 SourceCategoryType is a closed list (book, database,
+            # journal, preprint, private communication, proceedings, report,
+            # thesis, vamdc node): map the BibTeX entry types onto it. A
+            # program (Gaussian is a @misc) is cited as a report.
+            bibtype = BIBTEX_TO_XSAMS_CATEGORY.get(bib_data.entries[first_key].type.lower(), "report")
+            if "title" in bib_fields:
+                tmp_title = bib_fields['title']
             else:
                 tmp_title = None
-            if "pages" in bib_data.entries[bib_data.entries.keys(0)].fields:
-                tmp_page_begin, tmp_page_end  = re.split(r"[,-]", bib_data.entries[bib_data.entries.keys(0)].fields['pages'])
-            if "volume" in bib_data.entries[bib_data.entries.keys(0)].fields:
-                tmp_volume = bib_data.entries[bib_data.entries.keys(0)].fields['volume']
-            if "doi" in bib_data.entries[bib_data.entries.keys(0)].fields:
-                tmp_doi = bib_data.entries[bib_data.entries.keys(0)].fields['doi']
-            return BibRef(self.bib_id, "book", "SourceName", "2011", [Author("Author01", None), Author("Author02", None)], tmp_title)
+            tmp_page_begin = tmp_page_end = tmp_volume = tmp_doi = tmp_uri = None
+            if "pages" in bib_fields:
+                pages = [p.strip() for p in re.split("[,\u2013-]+", bib_fields['pages']) if p.strip()]
+                tmp_page_begin = pages[0] if pages else None
+                tmp_page_end = pages[-1] if len(pages) > 1 else None
+            if "volume" in bib_fields:
+                tmp_volume = bib_fields['volume']
+            if "doi" in bib_fields:
+                tmp_doi = bib_fields['doi']
+            if "url" in bib_fields:
+                tmp_uri = bib_fields['url']
+            # the columns of the row when the BibTeX lacks a field
+            tmp_volume = tmp_volume or (str(self.volume) if self.volume else None)
+            tmp_page_begin = tmp_page_begin or (self.page_begin or None)
+            tmp_page_end = tmp_page_end or (self.page_end or None)
+            tmp_doi = _bare_doi(tmp_doi or self.doi)
+            tmp_uri = tmp_uri or (self.uri or None)
+            if "year" in bib_fields:
+                year = bib_fields['year']
+            else:
+                year = "2222"
+            # where the work appeared; None omits the optional SourceName
+            # (it used to be the string "None")
+            sourcename = None
+            for field in ("journal", "booktitle", "publisher", "school", "institution",
+                          "organization", "howpublished", "note"):
+                if bib_fields.get(field):
+                    sourcename = bib_fields[field]
+                    break
 
+            # XSAMS wants at least one author: the editors when there are no authors (a book
+            # of collected papers, proceedings)
+            authors = []
+            for a in (bib_persons.get("author") or bib_persons.get("editor") or []):
+                # braces of BibTeX ("{Gaussian Inc.}", an organization) are not part of the name
+                authors.append(Author(str(a).replace("{", "").replace("}", ""), None))
+            return BibRef(self.bib_id, bibtype, sourcename, year, authors, tmp_title or "",
+                          Volume=tmp_volume, PageBegin=tmp_page_begin, PageEnd=tmp_page_end,
+                          DOI=tmp_doi, URI=tmp_uri, ArticleNumber=bib_fields.get("eid") or None)
 
-
-#class AuthGroup(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    name = models.CharField(unique=True, max_length=240)
-#    class Meta:
-#        db_table = u'auth_group'
-
-#class AuthGroupPermissions(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    group_id = models.IntegerField()
-#    permission_id = models.IntegerField()
-#    class Meta:
-#        db_table = u'auth_group_permissions'
-
-#class AuthMessage(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    user_id = models.IntegerField()
-#    message = models.TextField()
-#    class Meta:
-#        db_table = u'auth_message'
-
-#class AuthPermission(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    name = models.CharField(max_length=150)
-#    content_type_id = models.IntegerField()
-#    codename = models.CharField(unique=True, max_length=255)
-#    class Meta:
-#        db_table = u'auth_permission'
-
-#class AuthUser(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    username = models.CharField(unique=True, max_length=90)
-#    first_name = models.CharField(max_length=90)
-#    last_name = models.CharField(max_length=90)
-#    email = models.CharField(max_length=225)
-#    password = models.CharField(max_length=384)
-#    is_staff = models.IntegerField()
-#    is_active = models.IntegerField()
-#    is_superuser = models.IntegerField()
-#    last_login = models.DateTimeField()
-#    date_joined = models.DateTimeField()
-#    class Meta:
-#        db_table = u'auth_user'
-
-#class AuthUserGroups(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    user_id = models.IntegerField()
-#    group_id = models.IntegerField()
-#    class Meta:
-#        db_table = u'auth_user_groups'
-
-#class AuthUserUserPermissions(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    user_id = models.IntegerField()
-#    permission_id = models.IntegerField()
-#    class Meta:
-#        db_table = u'auth_user_user_permissions'
-
-#class Authors(models.Model):
-#    author_id = models.IntegerField(primary_key=True)
-#    name = models.CharField(max_length=600, blank=True)
-#    email = models.CharField(max_length=600, blank=True)
-#    address = models.TextField(blank=True)
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'authors'
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager()
 
 class BasisSets(models.Model):
     basisset_id = models.AutoField(primary_key=True)
     name = models.CharField(max_length = 45, blank=True, null=True,)
     description = models.TextField(blank=True, null=True,)
-    bibliographies = models.ManyToManyField(Bibliography)
+    bibliographies = models.ManyToManyField('Bibliography',
+        through='BasisSetsBibliographies',
+        through_fields=('basissets', 'bibliography'),
+    )
     time_stamp = models.DateTimeField(null=True, blank=True)
     qual_index = models.IntegerField(null=True, blank=True)
     comments = models.TextField(blank=True)
     class Meta:
-        db_table = u'basissets'
-    def __unicode__(self):
+        db_table = 'basissets'
+    def __str__(self):
         returnstring = ""
         if self.name:
             returnstring += self.name
@@ -275,78 +511,42 @@ class BasisSets(models.Model):
         return returnstring
 
 
-
-#class Bibliography(models.Model):
-#    bib_id = models.IntegerField(primary_key=True)
-#    type = models.ForeignKey("Reftype")
-#    series = models.ForeignKey("PublicationSeries")
-#    publisher = models.ForeignKey("Publishers")
-#    title = models.TextField(blank=True)
-#    volume = models.IntegerField(null=True, blank=True)
-#    doi = models.TextField(blank=True)
-#    page_begin = models.CharField(max_length=135, blank=True)
-#    page_end = models.CharField(max_length=135, blank=True)
-#    uri = models.TextField(blank=True)
-#    city = models.CharField(max_length=135, blank=True)
-#    version = models.CharField(max_length=135, blank=True)
-#    source_name = models.TextField(blank=True)
-#    date = models.DateField(null=True, blank=True)
-#    reference = models.TextField(blank=True)
-#    bibtex = models.TextField(blank=True)
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'bibliography'
-
-#class BasisSetsBibliographies(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    basissets = models.ForeignKey("BasisSets")
-#    bibliography = models.ForeignKey("Bibliography")
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'basissets_bibliographies'
-
-#class BibliographyAuthors(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    authors = models.ForeignKey("Authors")
-#    bibliography = models.ForeignKey("Bibliography")
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'bibliography_authors'
-
-#class BibliographyEditors(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    bibliography = models.ForeignKey("Bibliography")
-#    editors = models.ForeignKey("Editors")
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'bibliography_editors'
-
-class CalculationGroups(models.Model):
-    calcgroup_id = models.AutoField(primary_key=True)
-    comments = models.TextField(blank=True)
+class BasisSetsBibliographies(models.Model):
+    id = models.AutoField(primary_key=True)
+    basissets = models.ForeignKey('BasisSets', on_delete=models.DO_NOTHING)
+    bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
     class Meta:
-        db_table = u'calculationgroups'
+        db_table = 'basissets_bibliographies'
+
+class BibliographyAuthors(models.Model):
+    id = models.AutoField(primary_key=True)
+    authors = models.ForeignKey('Authors', on_delete=models.DO_NOTHING)
+    bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
+    class Meta:
+        db_table = 'bibliography_authors'
+
+class BibliographyEditors(models.Model):
+    id = models.AutoField(primary_key=True)
+    bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
+    editors = models.ForeignKey('Editors', on_delete=models.DO_NOTHING)
+    class Meta:
+        db_table = 'bibliography_editors'
 
 class ChemistryCodes(models.Model):
     code_id = models.AutoField(primary_key=True)
-    name = models.CharField(max_length = 200, null = True, blank=True)
-    version = models.CharField(max_length = 45, null = True, blank=True)
-    description = models.TextField( null = True, blank=True)
-    bibliographies = models.ManyToManyField(Bibliography)
+    name = models.CharField(max_length=200, null=True, blank=True)
+    version = models.CharField(max_length=45, null=True, blank=True)
+    description = models.TextField(null=True, blank=True)
+    bibliographies = models.ManyToManyField(Bibliography,
+        through='ChemistryCodesBibliographies',
+        through_fields=('chemistrycodes', 'bibliography'),
+    )
     time_stamp = models.DateTimeField(null=True, blank=True)
-    qual_index = models.IntegerField(blank=True, null = True)
     comments = models.TextField(blank=True)
+
     class Meta:
-        db_table = u'chemistrycodes'
-    def __unicode__(self):
+        db_table = 'chemistrycodes'
+    def __str__(self):
         returnstring = ""
         if self.name:
             returnstring += self.name
@@ -354,89 +554,104 @@ class ChemistryCodes(models.Model):
 
 class Calculations(models.Model):
     calc_id = models.AutoField(primary_key=True)
-    code = models.ForeignKey(ChemistryCodes)
-    input = models.TextField(blank=True) 
-    input_md5 = models.CharField(max_length = 45, blank=True)
-    output = models.TextField(blank=True)
-    output_md5 = models.CharField(max_length = 45, blank=True)
-    other_output = models.TextField(blank=True)
-    other_output_md5 = models.CharField(max_length = 45, blank=True)
+    code = models.ForeignKey(ChemistryCodes, on_delete = models.CASCADE)
+    input = models.TextField(blank=True, verbose_name="Input")
+    input_file = models.TextField(blank=True, verbose_name="Input File")
+    input_md5 = models.CharField(max_length=45, blank=True)
+    output = models.TextField(blank=True, verbose_name="Output")
+    output_file = models.TextField(blank=True, verbose_name="Output File")
+    output_md5 = models.CharField(max_length=45, blank=True)
+    other_output_file = models.TextField(null=True, blank=True, verbose_name="Additional File")
     time_stamp = models.DateTimeField(null=True, blank=True)
-    qual_index = models.IntegerField(null=True, blank=True)
+    qual_index = models.SmallIntegerField(null=True, blank=True, verbose_name="Quality Index", default=0)
     comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+
     class Meta:
-        db_table = u'calculations'
+        db_table = 'calculations'
                 
-    def __unicode__(self):
+    def __str__(self):
         stringreturn = ""
         if self.time_stamp:
-            stringreturn += "Entry date: " + self.time_stamp + "\n"
+            stringreturn += "Entry date: " + str(self.time_stamp) + "\n"
         if self.qual_index:
-            stringreturn += "Quality index: " + self.qual_index + "\n"
+            stringreturn += "Quality index: " + str(self.qual_index) + "\n"
         if self.code:
             stringreturn += "code: " + str(self.code) + "\n"
         if self.input_md5:
             stringreturn += "Input File md5: " + self.input_md5 + "\n"
         if self.output_md5:
             stringreturn += "Output File md5: " + self.output_md5 + "\n"
-        if self.other_output_md5:
-            stringreturn += "Other Output File md5: " + self.other_output_md5 + "\n"
         if len(stringreturn) > 0:
             return stringreturn
         else:
             return "No Data"
 
-class CalculationLists(models.Model):
-    calc_list_id = models.AutoField(primary_key=True)
-    calcgroup = models.ForeignKey(CalculationGroups)
-    calc = models.ForeignKey(Calculations)
-    comments = models.TextField(blank=True)
+class ChemistryCodesBibliographies(models.Model):
+    id = models.AutoField(primary_key=True)
+    chemistrycodes = models.ForeignKey('ChemistryCodes', on_delete=models.DO_NOTHING)
+    bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
     class Meta:
-        db_table = u'calculationlists'
+        db_table = 'chemistrycodes_bibliographies'
 
+class DdResonances(models.Model):
+    dd_id = models.AutoField(primary_key=True)
+    vibanalisysanarmonic = models.ForeignKey('VibrationalAnalysesAnarmonic', on_delete=models.DO_NOTHING)
+    vib_id1 = models.ForeignKey('TabulatedVibrations', db_column='vib_id1', related_name='vib_id1', on_delete=models.DO_NOTHING)
+    vib_id2 = models.ForeignKey('TabulatedVibrations', db_column='vib_id2', related_name='vib_id2', on_delete=models.DO_NOTHING)
+    k = models.FloatField(null=True, blank=True)
+    class Meta:
+        db_table = 'ddresonances'
 
+class DipoleMoments(models.Model):
+    dip_id = models.AutoField(primary_key=True)
+    state = models.ForeignKey('ElectronicStates', on_delete=models.DO_NOTHING)
+    mu_x = models.FloatField()
+    mu_y = models.FloatField()
+    mu_z = models.FloatField()
+    bibliographies = models.ManyToManyField('Bibliography',
+        through='DipoleMomentsBibliographies',
+        through_fields=('dipolemoments', 'bibliography'),
+    )
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.IntegerField(null=True, blank=True, verbose_name = "Quality Index")
+    comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+    class Meta:
+        db_table = 'dipolemoments'
+    def __str__(self):
+        return "mu_x: " + str(self.mu_x) + " mu_y: " + str(self.mu_y) + " mu_z: " + str(self.mu_z)
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager() 
 
-#class ChemistryCodesBibliographies(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    chemistrycodes = models.ForeignKey("ChemistryCodes")
-#    bibliography = models.ForeignKey("Bibliography")
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'chemistry_codes_bibliographies'
-
-#class DdResonances(models.Model):
-#    dd_id = models.IntegerField(primary_key=True)
-#    vibanalisys = models.ForeignKey("VibrationalAnalyses")
-#    vib_id1 = models.ForeignKey("TabulatedVibrations", db_column='vib_id1', related_name = "vib_1")
-#    vib_id2 = models.ForeignKey("TabulatedVibrations", db_column='vib_id2', related_name = "vib_2")
-#    k = models.FloatField(null=True, blank=True)
-#    class Meta:
-#        db_table = u'dd_resonances'
-
-#class DipoleMoments(models.Model):
-#    dip_id = models.IntegerField(primary_key=True)
-#    state = models.ForeignKey("ElectronicStates")
-#    calc_group = models.ForeignKey("CalculationGroups")
-#    mu_x = models.FloatField()
-#    mu_y = models.FloatField()
-#    mu_z = models.FloatField()
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'dipole_moments'
-
-#class DipoleMomentsBibliographies(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    dipole_moments = models.ForeignKey("DipoleMoments")
-#    bibliography = models.ForeignKey("Bibliography")
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'dipole_moments_bibliographies'
+class DipoleMomentsBibliographies(models.Model):
+    id = models.AutoField(primary_key= True)
+    dipolemoments = models.ForeignKey('DipoleMoments', on_delete=models.DO_NOTHING)
+    bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.IntegerField(null=True, blank=True, verbose_name = "Quality Index")
+    comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+    class Meta:
+        db_table = 'dipolemoments_bibliographies'
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager()
 
 #class DjangoAdminLog(models.Model):
 #    id = models.IntegerField(primary_key=True)
@@ -472,53 +687,84 @@ class CalculationLists(models.Model):
 #    class Meta:
 #        db_table = u'django_site'
 
-#class Editors(models.Model):
-#    editor_id = models.IntegerField(primary_key=True)
-#    name = models.CharField(max_length=600, blank=True)
-#    address = models.TextField(blank=True)
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'editors'
 
 
 
-#class ElectronicStatesBibliographies(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    electronic_states = models.ForeignKey("ElectronicStates")
-#    bibliography = models.ForeignKey("Bibliography")
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'electronic_states_bibliographies'
 
-#class ElectronicTransitions(models.Model):
-#    transition_id = models.IntegerField(primary_key=True)
-#    low_state = models.ForeignKey("ElectronicStates", related_name = "state_1")
-#    up_state = models.ForeignKey("ElectronicStates", related_name = "state_2")
-#    calc_group = models.ForeignKey(CalculationGroups)
-#    energy = models.FloatField(null=True, blank=True)
-#    osc_strenght = models.FloatField(null=True, blank=True)
-#    mu_x = models.FloatField(null=True, blank=True)
-#    mu_y = models.FloatField(null=True, blank=True)
-#    mu_z = models.FloatField(null=True, blank=True)
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'electronic_transitions'
 
-#class ElectronicTransitionsBibliographies(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    electronictransitions = models.ForeignKey("ElectronicTransitions")
-#    bibliography = models.ForeignKey("Bibliography")
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'electronic_transitions_bibliographies'
+class ElectronicStatesBibliographies(models.Model):
+    id = models.AutoField(primary_key= True)
+    electronicstates = models.ForeignKey('ElectronicStates', on_delete=models.DO_NOTHING)
+    bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.IntegerField(null=True, blank=True, verbose_name = "Quality Index")
+    comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+    class Meta:
+        db_table = 'electronicstates_bibliographies'
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager() 
+
+class ElectronicTransitions(models.Model):
+    transition_id = models.AutoField(primary_key=True)
+    low_state = models.ForeignKey('ElectronicStates', related_name = 'low_state', on_delete=models.DO_NOTHING)
+    up_state = models.ForeignKey('ElectronicStates', related_name = 'up_state', on_delete=models.DO_NOTHING)
+    task = models.ForeignKey('Tasks', on_delete=models.DO_NOTHING)
+    energy = models.FloatField(null=True, blank=True)
+    osc_strenght = models.FloatField(null=True, blank=True)
+    mu_x = models.FloatField(null=True, blank=True)
+    mu_y = models.FloatField(null=True, blank=True)
+    mu_z = models.FloatField(null=True, blank=True)
+    bibliographies = models.ManyToManyField('Bibliography',
+        through='ElectronicTransitionsBibliographies',
+        through_fields=('electronictransitions', 'bibliography'),
+    )
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.IntegerField(null=True, blank=True, verbose_name = "Quality Index")
+    comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+    class Meta:
+        db_table = 'electronictransitions'
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager() 
+
+class ElectronicTransitionsBibliographies(models.Model):
+    id = models.AutoField(primary_key= True)
+    electronictransitions = models.ForeignKey('ElectronicTransitions', on_delete=models.DO_NOTHING)
+    bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.IntegerField(null=True, blank=True, verbose_name = "Quality Index")
+    comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+    class Meta:
+        db_table = 'electronictransitions_bibliographies'
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager()
+
 
 class Elements(models.Model): 
     element_id = models.AutoField(primary_key=True)
@@ -528,125 +774,193 @@ class Elements(models.Model):
     atomic_mass = models.IntegerField(null=True, blank=True)
     element_group = models.CharField(max_length = 45, blank=True)
     standard_atomic_weight = models.FloatField(null=True, blank=True)
-    isotope_of = models.ForeignKey("self", null=True, blank=True)
+    isotope_of = models.ForeignKey("self", null=True, blank=True, on_delete=models.DO_NOTHING)
     class Meta:
-        db_table = u'elements'
-    def __unicode__(self):
+        db_table = 'elements'
+    def __str__(self):
         return self.name + "(" + self.symbol + ", " + str(self.atomic_number) +  ", " + str(self.atomic_mass) + ")"
     def electron_number(self):
         return self.atomic_number
 
-
-
-
-
-#class FermiResonances(models.Model):
-#    fermi_id = models.IntegerField(primary_key=True)
-#    vib_analisys = models.ForeignKey("VibrationalAnalyses")
-#    vib_id1 = models.ForeignKey("TabulatedVibrations", db_column='vib_id1', related_name = "vib_3")
-#    vib_id2 = models.ForeignKey("TabulatedVibrations", db_column='vib_id2', related_name = "vib_4")
-#    vib_id3 = models.ForeignKey("TabulatedVibrations", db_column='vib_id3', related_name = "vib_5")
-#    fi = models.FloatField(null=True, blank=True)
-#    class Meta:
-#        db_table = u'fermi_resonances'
-
-class Geometries(models.Model):
-    geom_id = models.AutoField(primary_key=True)
-    geometry = models.TextField(blank=True)
-    geometry_md5 = models.CharField(max_length = 45, blank=True)
-    sym_group = models.TextField(blank=True)
-    sym_elements = models.TextField(blank=True)
+class Xcclasses(models.Model):
+    xcclasses_id = models.AutoField(primary_key=True)
+    name = models.CharField(max_length = 200, blank=True)
+    description = models.TextField(blank=True)
+    bibliographies = models.ManyToManyField(Bibliography, 
+        through='XcclassesBibliographies', 
+        through_fields=('xcclasses', 'bibliography'),
+    )
     time_stamp = models.DateTimeField(null=True, blank=True)
-    qual_index = models.IntegerField(null=True, blank=True)
     comments = models.TextField(blank=True)
     class Meta:
-        db_table = u'geometries'
-    def __unicode__(self):
-        return str(self.geometry)
-    def returncmlstructure(self, SourceRefIDs):
+        db_table = 'xcclasses'
+    def __str__(self):
+        if self.xcclasses_id:
+            if self.name:
+                return "XC Class " + str(self.name)
+            else:
+                return "XC Class " + str(self.xcclasses_id)
+        else:
+            return "XC Class 0"
+
+class XcclassesBibliographies(models.Model):
+    id = models.AutoField(primary_key=True)
+    xcclasses = models.ForeignKey(Xcclasses, on_delete = models.CASCADE)
+    bibliography = models.ForeignKey(Bibliography, on_delete = models.CASCADE)
+
+    class Meta:
+        db_table = u'xcclasses_bibliographies'
+
+class Geometryclasses(models.Model):
+    geometryclass_id = models.AutoField(primary_key=True)
+    geometry = models.TextField(blank=True, verbose_name = "Geometry (CML Format)")
+    geometry_md5 = models.CharField(max_length = 45, blank=True)
+    comments = models.TextField(blank=True)
+    class Meta:
+        db_table = 'geometryclasses'
+    def __str__(self):
+        if self.geometryclass_id:
+            return "Geometry Class " + str(self.geometryclass_id)
+        else:
+            return "Geometry Class 0"
+    def calculate_md5(self):
+        if self.geometry:
+            m = md5()
+            m.update(re.split("[\r\n]+", str(self.geometry), 2)[2])
+            self.geometry_md5 = m.hexdigest()
+    def returncmlstructure(self):
         #this function return the geometry stored in self.geometry (cml format)
-        #return returnXMLSource(SourceRefIDs, NodeName) + self.geometry 
-        return makeSourceRefs(SourceRefIDs) + self.geometry 
-    def returnelementslist(self):
-        #this function return the list of elements
-        result = []
-        atoms = re.findall('id=".*" element', self.geometry)
-        for row in atoms:
-            s = row.split('"')
-            result.append(s[1])
-            #result.append(s[3] + s[1].replace("a", None))
+        return self.geometry 
+
+class FermiResonances(models.Model):
+    fermi_id = models.AutoField(primary_key=True)
+    vibanalisysanarmonic = models.ForeignKey('VibrationalAnalysesAnarmonic', on_delete=models.DO_NOTHING)
+    vib_id1 = models.ForeignKey('TabulatedVibrations', db_column='vib_id1', related_name='vib_id3', on_delete=models.DO_NOTHING)
+    vib_id2 = models.ForeignKey('TabulatedVibrations', db_column='vib_id2', related_name='vib_id4', on_delete=models.DO_NOTHING)
+    vib_id3 = models.ForeignKey('TabulatedVibrations', db_column='vib_id3', related_name='vib_id5', on_delete=models.DO_NOTHING)
+    fi = models.FloatField(null=True, blank=True)
+    class Meta:
+        db_table = 'fermiresonances'
+
+
+class IonisationEnergies(models.Model):
+    ion_id = models.AutoField(primary_key=True)
+    start_state = models.ForeignKey('ElectronicStates', related_name = 'start_state', on_delete=models.DO_NOTHING)
+    ion_state = models.ForeignKey('ElectronicStates', related_name = 'ion_state', on_delete=models.DO_NOTHING)
+    iontype = models.ForeignKey('IonisationTypes', on_delete=models.DO_NOTHING)
+    energy = models.FloatField(null=True, blank=True)
+    bibliographies = models.ManyToManyField('Bibliography',
+        through='IonisationEnergiesBibliographies',
+        through_fields=('ionisationenergies', 'bibliography'),
+    )
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.IntegerField(null=True, blank=True, verbose_name = "Quality Index")
+    comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+    class Meta:
+        db_table = 'ionisationenergies'
+    def __str__(self):
+        result = ""
+        if self.start_state.task.species.inchi:
+            result += "from " + self.start_state.task.species.inchi
+        if self.ion_state.task.species.inchi:
+            result += " to " + self.ion_state.task.species.inchi
+        if self.iontype:
+            result += ", Type " + self.iontype.description
+        if self.energy:
+            result += ", Energy " + str(self.energy)
         return result
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager()
 
-
-#class IonisationEnergies(models.Model):
-#    ion_id = models.IntegerField(primary_key=True)
-#    start_state = models.ForeignKey("ElectronicStates", related_name = "state_3")
-#    ion_state = models.ForeignKey("ElectronicStates", related_name = "state_4")
-#    iontype = models.ForeignKey("IonisationTypes")
-#    energy = models.FloatField(null=True, blank=True)
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'ionisation_energies'
-
-#class IonisationEnergiesBibliographies(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    ionisation_energies = models.ForeignKey("IonisationEnergies")
-#    bibliography = models.ForeignKey("Bibliography")
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'ionisation_energies_bibliographies'
-
-#class IonisationTypes(models.Model):
-#    iontype_id = models.IntegerField(primary_key=True)
-#    description = models.TextField(blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'ionisation_types'
-
+class IonisationEnergiesBibliographies(models.Model):
+    id = models.AutoField(primary_key= True)
+    ionisationenergies = models.ForeignKey('IonisationEnergies', on_delete=models.DO_NOTHING)
+    bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.IntegerField(null=True, blank=True, verbose_name = "Quality Index")
+    comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+    class Meta:
+        db_table = 'ionisationenergies_bibliographies'
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager() 
+    
+class IonisationTypes(models.Model):
+    iontype_id = models.AutoField(primary_key=True)
+    description = models.TextField(blank=True)
+    comments = models.TextField(blank=True)
+    class Meta:
+        db_table = 'ionisationtypes'
+    def __str__(self):
+        result = ""
+        if self.description:
+            result = "IonType: " + self.description
+        else:
+            if self.iontype_id:
+                result =  "IonType ID: " + str(self.iontype_id)
+            else:
+                result =  "IonType ID: 0"
+        return result
+        
 class MolecularSpecies(models.Model):
     species_id = models.AutoField(primary_key=True)
-    name = models.TextField(null=True, blank=True)
-    formula = models.TextField(null=True, blank=True)
-    inchi = models.TextField(null=True, blank=True)
-    inchikey = models.CharField(max_length = 45, blank=True)
-    aromatic_cycles = models.IntegerField(null=True, blank=True)
-    charge = models.IntegerField(null=True, blank=True)
-    time_stamp = models.DateTimeField(null=True, blank=True)
-    qual_index = models.IntegerField(null=True, blank=True)
+    name = models.TextField(blank=True, null=True)
+    formula = models.CharField(max_length=100, blank=True, null=True, verbose_name = "Stoichiometryc Formula")
+    inchi = models.TextField(blank=True, null=True)
+    inchikey = models.CharField(max_length=100, blank=True)
+    aromatic_cycles = models.PositiveSmallIntegerField(blank=True, null=True)
+    charge = models.SmallIntegerField(blank=True, null=True)
+    time_stamp = models.DateTimeField(blank=True, null=True)
     comments = models.TextField(blank=True)
-    isotopologue_of = models.ForeignKey("self", blank=True, null=True)
+    isotopologue_of = models.ForeignKey('self', models.DO_NOTHING, blank=True, null=True)
+#    qual_index = models.IntegerField(null=True, blank=True, verbose_name = "Quality Index")
+#    time_exp = models.DateTimeField(null=True, blank=True)
     
     def _get_molweight(self): return self.molweight()
     def _set_molweight(self, value): pass
     totalmolweight = property(_get_molweight,_set_molweight)
-
+    
     class Meta:
-        db_table = u'molecularspecies'
-    def __unicode__(self):
+        db_table = 'molecularspecies'
+        managed = False
+    def standard_inchi(self):
+        """InChI with its "InChI=" prefix, as XSAMS wants (the database
+        stores it without)."""
+        if not self.inchi:
+            return ''
+        return self.inchi if self.inchi.startswith('InChI=') else 'InChI=' + self.inchi
+    def __str__(self):
         return_string = ""
         if self.name:
-            return_string += "name: " + self.name + ";"
+            return_string += "name: " + self.name + "; "
         if self.formula:
-            return_string += "formula: " + self.formula + ";"
-        #if self.inchi:
-        #    return_string += "inchi: " + self.inchi + ";"
-        if self.inchikey:
-            return_string += "inchikey: " + self.inchikey + ";"
-        #if self.aromatic_cycles:
-        #    return_string += "aromatic_cycles: " + self.aromatic_cycles + ";"
-        #if self.charge:
-        #    return_string += "charge: " + self.charge + ";"
+            return_string += "formula: " + self.formula + "; "
+        if self.charge:
+            return_string += "charge: " + str(self.charge) + "; "
         if len(return_string)>0:
-            return_string = return_string[:-1]
+            return_string = return_string[:-2]
+        else:
+            return_string = "Inchi: " + self.inchi
         return return_string
     def atoms(self):
-        result = []
-        for element in self.elementspecies_set.all():
-            result.append(element)
+        result = list(self.elementspecies_set.all())
         return result
     def electrons_number(self):
         electrons = 0
@@ -654,129 +968,184 @@ class MolecularSpecies(models.Model):
             electrons += tmp_atom.electron_number()
         electrons += self.charge
         return electrons
+    def inchi_without_charge(self):
+        if self.inchi:
+            return self.inchi.split("/q")[0].strip()
+        else:
+            #Error
+            return "Inchi undefined"
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
     def molweight(self):
         weight = 0
         if self.species_id:
-            elements_species = ElementSpecies.objects.filter(species = self)
+            elements_species = ElementSpecies.objects.filter(species = self).select_related("element").order_by("pk")
             for e in elements_species:
-                weight += e.element.standard_atomic_weight
+                weight += float(e.element.standard_atomic_weight)
         return weight
-        
+    def OrdinaryStructuralFormula(self):
+        result = ""
+        if self.formula:
+            s = False
+            for c in self.formula:
+                if re.match(r"[0-9]", c):
+                    if not s:
+                        result += "\\u005F{" + c
+                        s = True
+                    else:
+                        result += c
+                else:
+                    if s:
+                        result += "}" + c
+                        s = False
+                    else:
+                        result += c
+            if s:
+                result += "}"
+            result = "$" + result  + "$" 
+        else:
+            result += "$NOFORMULA$"
+        return result
+    
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager()
         
 class ElementSpecies(models.Model):
     elemspecies_id = models.AutoField(primary_key=True)
-    element = models.ForeignKey(Elements)
-    species = models.ForeignKey(MolecularSpecies)
-    number = models.IntegerField(null=True, blank=True)
-    comments = models.TextField(blank=True)
+    element = models.ForeignKey('Elements', on_delete=models.DO_NOTHING)
+    species = models.ForeignKey('MolecularSpecies', on_delete=models.DO_NOTHING)
+    #number = models.IntegerField(null=True, blank=True)
+    #comments = models.TextField(blank=True)
     class Meta:
-        db_table = u'elementspecies'
+        db_table = 'elementspecies'
 
-#class Polarisabilities(models.Model):
-#    pol_id = models.IntegerField(primary_key=True)
-#    state = models.ForeignKey("ElectronicStates")
-#    calc_group = models.ForeignKey("CalculationGroups")
-#    low_freq_lim = models.FloatField(null=True, blank=True)
-#    up_freq_lim = models.FloatField(null=True, blank=True)
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'polarisabilities'
+class Polarisabilities(models.Model):
+    pol_id = models.AutoField(primary_key=True)
+    state = models.ForeignKey('ElectronicStates', on_delete=models.DO_NOTHING)
+    task = models.ForeignKey('Tasks', on_delete=models.DO_NOTHING)
+    bibliographies = models.ManyToManyField('Bibliography',
+        through='PolarisabilitiesBibliographies',
+        through_fields=('polarisabilities', 'bibliography'),
+    )
+    low_freq_lim = models.FloatField(null=True, blank=True)
+    up_freq_lim = models.FloatField(null=True, blank=True)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.IntegerField(null=True, blank=True, verbose_name = "Quality Index")
+    comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+    class Meta:
+        db_table = 'polarisabilities'
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager()
 
-#class PolarisabilitiesBibliographies(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    polarisabilities = models.ForeignKey("Polarisabilities")
-#    bibliography = models.ForeignKey("Bibliography")
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'polarisabilities_bibliographies'
-
-#class PublicationSeries(models.Model):
-#    series_id = models.IntegerField(primary_key=True)
-#    name = models.CharField(max_length=600, blank=True)
-#    shortname = models.CharField(max_length=600, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'publication_series'
-
-#class Publishers(models.Model):
-#    publisher_id = models.IntegerField(primary_key=True)
-#    name = models.CharField(max_length=600, blank=True)
-#    address = models.TextField(blank=True)
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'publishers'
-
-#class Reftype(models.Model):
-#    type_id = models.IntegerField(primary_key=True)
-#    description = models.CharField(max_length=600, blank=True)
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'reftype'
-
+class PolarisabilitiesBibliographies(models.Model):
+    id = models.AutoField(primary_key= True)
+    polarisabilities = models.ForeignKey('Polarisabilities', on_delete=models.DO_NOTHING)
+    bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.IntegerField(null=True, blank=True, verbose_name = "Quality Index")
+    comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+    class Meta:
+        db_table = 'polarisabilities_bibliographies'
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager()
 
 
 
-#class RotationalConstantsBibliographies(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    rotational_constants = models.ForeignKey("RotationalConstants")
-#    bibliography = models.ForeignKey("Bibliography")
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'rotational_constants_bibliographies'
 
-#class TabulatedChis(models.Model):
-#    chiid = models.IntegerField(primary_key=True)
-#    vibanalisys = models.ForeignKey("VibrationalAnalyses")
-#    vib_id1 = models.ForeignKey("TabulatedVibrations", db_column='vib_id1', related_name = "vib_8")
-#    vib_id2 = models.ForeignKey("TabulatedVibrations", db_column='vib_id2', related_name = "vib_9")
-#    chi = models.FloatField(null=True, blank=True)
-#    class Meta:
-#        db_table = u'tabulated_chis'
 
-#class TabulatedPolarisabilities(models.Model):
-#    poltable_id = models.IntegerField(primary_key=True)
-#    pol = models.ForeignKey("Polarisabilities")
-#    frequency = models.FloatField()
-#    re_alpha_xx = models.FloatField(null=True, blank=True)
-#    im_alpha_xx = models.FloatField(null=True, blank=True)
-#    re_alpha_yy = models.FloatField(null=True, blank=True)
-#    im_alpha_yy = models.FloatField(null=True, blank=True)
-#    re_alpha_zz = models.FloatField(null=True, blank=True)
-#    im_alpha_zz = models.FloatField(null=True, blank=True)
-#    re_alpha_xy = models.FloatField(null=True, blank=True)
-#    im_alpha_xy = models.FloatField(null=True, blank=True)
-#    re_alpha_xz = models.FloatField(null=True, blank=True)
-#    im_alpha_xz = models.FloatField(null=True, blank=True)
-#    re_alpha_yz = models.FloatField(null=True, blank=True)
-#    im_alpha_yz = models.FloatField(null=True, blank=True)
-#    class Meta:
-#        db_table = u'tabulated_polarisabilities'
+
+
+
+class RotationalConstantsBibliographies(models.Model):
+    id = models.AutoField(primary_key= True)
+    rotationalconstants = models.ForeignKey('RotationalConstants', on_delete=models.DO_NOTHING)
+    bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.IntegerField(null=True, blank=True, verbose_name = "Quality Index")
+    comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+    class Meta:
+        db_table = 'rotationalconstants_bibliographies'
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager() 
+
+class TabulatedChis(models.Model):
+    chiid = models.AutoField(primary_key=True)
+    vibanalisysanarmonic = models.ForeignKey('VibrationalAnalysesAnarmonic', on_delete=models.DO_NOTHING)
+    vib_id1 = models.ForeignKey('TabulatedVibrations', db_column='vib_id1', related_name='vib_id6', on_delete=models.DO_NOTHING)
+    vib_id2 = models.ForeignKey('TabulatedVibrations', db_column='vib_id2', related_name='vib_id7', on_delete=models.DO_NOTHING)
+    chi = models.FloatField(null=True, blank=True)
+    class Meta:
+        db_table = 'tabulatedchis'
+
+class TabulatedPolarisabilities(models.Model):
+    poltable_id = models.AutoField(primary_key=True)
+    pol = models.ForeignKey('Polarisabilities', on_delete=models.DO_NOTHING)
+    frequency = models.FloatField()
+    re_alpha_xx = models.FloatField(null=True, blank=True)
+    im_alpha_xx = models.FloatField(null=True, blank=True)
+    re_alpha_yy = models.FloatField(null=True, blank=True)
+    im_alpha_yy = models.FloatField(null=True, blank=True)
+    re_alpha_zz = models.FloatField(null=True, blank=True)
+    im_alpha_zz = models.FloatField(null=True, blank=True)
+    re_alpha_xy = models.FloatField(null=True, blank=True)
+    im_alpha_xy = models.FloatField(null=True, blank=True)
+    re_alpha_xz = models.FloatField(null=True, blank=True)
+    im_alpha_xz = models.FloatField(null=True, blank=True)
+    re_alpha_yz = models.FloatField(null=True, blank=True)
+    im_alpha_yz = models.FloatField(null=True, blank=True)
+    class Meta:
+        db_table = 'tabulated_polarisabilities'
 
 
         
 class TheoryLevels(models.Model):
     thlevel_id = models.AutoField(primary_key=True)
-    name = models.CharField(max_length = 45, blank=True)
+    name = models.CharField(max_length=45, blank=True)
     description = models.TextField(blank=True)
-    bibliographies = models.ManyToManyField(Bibliography)
+    bibliographies = models.ManyToManyField(Bibliography, 
+        through='TheoryLevelsBibliographies', 
+        through_fields=('theorylevels', 'bibliography'),
+    )
     time_stamp = models.DateTimeField(null=True, blank=True)
-    qual_index = models.IntegerField(null=True, blank=True)
-    xc_name = models.TextField(blank=True)
-    xc_description = models.TextField(blank=True)
     comments = models.TextField(blank=True, null=True)
+
     class Meta:
-        db_table = u'theorylevels'
-    def __unicode__(self):
+        db_table = 'theorylevels'
+
+    def __str__(self):
         returnstring = ""
         if self.name:
             returnstring += self.name
@@ -789,18 +1158,46 @@ class TheoryLevels(models.Model):
     #def fullprint(self):
     #    print "th_level_id:" + str(self.th_level_id) + "name:" + str(self.name) + "description:" + str(self.description) + "time_stamp:" + str(self.time_stamp) + "qual_index:"  + str(self.qual_index) + "comments:" + str(self.comments)
 
-class Tasks(models.Model):
-    task_id = models.AutoField(primary_key=True)
-    thlevel = models.ForeignKey(TheoryLevels)
-    calc = models.ForeignKey(Calculations)
+class TasksClasses(models.Model):
+    tasksclass_id = models.AutoField(primary_key=True)
     name = models.CharField(max_length=45)
     description = models.TextField(blank=True)
     time_stamp = models.DateTimeField(null=True, blank=True)
-    qual_index = models.IntegerField(null=True, blank=True)
     comments = models.TextField(blank=True)
+    
     class Meta:
-        db_table = u'tasks'
-    def __unicode__(self):
+        db_table = u'tasksclasses'
+        indexes = [ models.Index(fields=['name'], name='tasksclass_idx'), ]
+        #constraints = [ models.UniqueConstraint(fields=['name'], name='tasksclass_unique'), ]
+    
+    unique = ['name']
+    
+    def __str__(self):
+        stringreturn = ""
+        if self.name:
+            stringreturn += u"Task: " + str(self.name) + u""
+        if len(stringreturn) <= 0:
+            stringreturn = u"No Data"
+        return stringreturn
+
+class Tasks(models.Model):
+    task_id = models.AutoField(primary_key=True)
+    #thleveltask = models.ForeignKey(TheoryLevelsTasks, on_delete = models.CASCADE)
+    calc = models.ForeignKey(Calculations, on_delete = models.CASCADE)
+    other_output_file = models.TextField(null=True, blank=True, verbose_name="Additional File")
+    species = models.ForeignKey(MolecularSpecies, on_delete = models.CASCADE)
+    number = models.IntegerField(verbose_name="Task number")
+    tasksclass = models.ForeignKey(TasksClasses, on_delete = models.CASCADE)
+    name = models.CharField(max_length=100)
+    description = models.TextField(blank=True, null=True, )
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.SmallIntegerField(null=True, blank=True, verbose_name="Quality Index", default=0)
+    comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'tasks'
+    def __str__(self):
         returnstring = ""
         if self.name:
             returnstring += self.name
@@ -817,64 +1214,215 @@ class Tasks(models.Model):
             else:
                 bs_list_id.append(bs.basisset)
         return bs_list_id
-    def returnmethoddescriptionandbib(self):
+    def returnmethoddescriptionandbib(self, window=None):
+        # window: TimeWindow of the query; only bibliography entries
+        # inserted by then are returned (default: now)
         methoddescription = ""
         bibliographies = []
+        window = window or TimeWindow()
+        def references(owner):
+            return window.once(('references', type(owner), owner.pk), lambda: [
+                (bib.bib_id, bib.bibtextoref()) for bib in active(owner.bibliographies.all(), window)])
         #Chemistry code
         methoddescription += "implementation: " + self.calc.code.name + " " + self.calc.code.version + "\n"
-        for bib in self.calc.code.bibliographies.all():
-            if not (bib in bibliographies):
-                bibliographies.append(bib)
+        for bib_id, bibrefobject in references(self.calc.code):
+            if not (bib_id in [b.SourceID for b in bibliographies]):
+                if not bibrefobject is None:
+                    bibliographies.append(bibrefobject)
         #Theory level
-        methoddescription += "theory: " + self.thlevel.description + "\n"
-        if self.thlevel.xc_name:
-            methoddescription += "xc: " + self.thlevel.xc_description + "\n"
-        for bib in self.thlevel.bibliographies.all():
-            if not (bib in bibliographies):
-                bibliographies.append(bib)
+        methoddescription += "theory: " + self.theorylevelstasks.thlevel.name + "\n"
+        if self.theorylevelstasks.xcclass.name:
+            methoddescription += "xc: " + self.theorylevelstasks.xcclass.name + "\n"
+        for bib_id, bibrefobject in references(self.theorylevelstasks.thlevel):
+            if not (bib_id in [b.SourceID for b in bibliographies]):
+                if not bibrefobject is None:
+                    bibliographies.append(bibrefobject)
+        for bib_id, bibrefobject in references(self.theorylevelstasks.xcclass):
+            if not (bib_id in [b.SourceID for b in bibliographies]):
+                if not bibrefobject is None:
+                    bibliographies.append(bibrefobject)
         #Basis sets
         bslist = self.usedbasissets()
         if len(bslist) > 0:
             methoddescription += "basis sets: "
             for bs in bslist:
                 methoddescription += bs.name + ", "
-                for bib in bs.bibliographies.all():
-                    if not (bib in bibliographies):
-                        bibliographies.append(bib)
+                for bib_id, bibrefobject in references(bs):
+                    if not (bib_id in [b.SourceID for b in bibliographies]):
+                        if not bibrefobject is None:
+                            bibliographies.append(bibrefobject)
             methoddescription = methoddescription[:-2] + "\n"
         return methoddescription, bibliographies
+
+class Geometries(models.Model):
+    #geom_id = models.AutoField(primary_key=True)
+    task = models.OneToOneField(Tasks, on_delete = models.CASCADE, primary_key=True)
+    geometry = models.TextField(blank=True, verbose_name="Geometry (CML Format)")
+    geometry_md5 = models.CharField(max_length=45, blank=True)
+    sym_group = models.CharField(max_length=45, blank=True, verbose_name="Symmetry Group")
+    sym_elements = models.TextField(blank=True, verbose_name="Symmetry Elements")
+    geometryclass = models.ForeignKey(Geometryclasses, on_delete = models.CASCADE)
+    geometryclass_results = models.TextField(blank=True, verbose_name="Geometryclass Results")
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.SmallIntegerField(null=True, blank=True, verbose_name="Quality Index", default=0)
+    comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
     
+    class Meta:
+        db_table = 'geometries'
+    def __str__(self):
+        result = ""
+        # the primary key of a geometry is its task
+        electronicstates = ElectronicStates.alive_objects.filter(task = self.pk, is_minimum = True )
+        if len(electronicstates) > 0:
+            if self.geometry_md5:
+                result += "MD5: " + self.geometry_md5 + ", "
+            if self.sym_group:
+                result += "Symmetry Group:" + self.sym_group + ", "
+            result += str(electronicstates[0].task.species)
+            
+        else:
+            if self.geometry_md5:
+                result =  "MD5: " + self.geometry_md5
+            else:
+                result =  self.geometry[0:20] + "..."
+        return result
+            
+    def calculate_md5(self):
+        if self.geometry:
+            m=md5()
+            m.update(re.split("[\r\n]+", str(self.geometry), 2)[2])
+            self.geometry_md5 = m.hexdigest()
+    def returncmlstructure(self, SourceRefIDs = None):
+        #this function return the geometry stored in self.geometry (cml format)
+        if SourceRefIDs:
+            return makeSourceRefs(SourceRefIDs) + self.geometry 
+        else:
+            return self.geometry 
+    def returnelementslist(self):
+        #this function return the list of elements
+        result = []
+        atoms = re.findall('id=".*" element', self.geometry)
+        for row in atoms:
+            s = row.split('"')
+            result.append(s[1])
+            #result.append(s[3] + s[1].replace("a", None))
+        return result
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager()
+
+class TheoryLevelsTasks(models.Model):
+    #thleveltask_id = models.AutoField(primary_key=True)
+    task = models.OneToOneField(Tasks, on_delete = models.CASCADE, primary_key=True)
+    name = models.CharField(max_length=100)
+    thlevel = models.ForeignKey(TheoryLevels, on_delete = models.CASCADE)
+    thlevel_option = models.TextField(blank=True, null=True, verbose_name="Theory level options")
+    xcclass = models.ForeignKey(Xcclasses, on_delete = models.CASCADE, null=True)
+    xc_description = models.TextField(blank=True, null=True, verbose_name="XC description")
+    basissets_description = models.TextField(blank=True, null=True, verbose_name="Basis Sets description")
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.SmallIntegerField(null=True, blank=True, verbose_name="Quality Index", default=0)
+    comments = models.TextField(blank=True, null=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+    
+    class Meta:
+        db_table = u'theorylevels_tasks'
+    
+    unique = ['task']
+    change_to_expire = ['name', 'thlevel', 'thlevel_option', 'xcclass', 
+                        'xc_description', 'basissets_description', ]
+    objects = models.Manager()  # The default manager.
+    alive_objects = GenericModelNotExpiredManager()
+    
+    def chainexpire(self):
+        self.expire()
+        for t in Tasks.alive_objects.filter(theorylevelstasks = self):
+            t.chainexpire()
+    
+    def str_xc(self):
+        try:
+            xceval = ast.literal_eval(self.xc_description)
+        except:
+            return self.xc_description
+        str_xc = ""
+        if type(xceval) is dict:
+            for key,val in xceval.items():
+                str_xc += key + "= " + str(val) + "\n"
+        return str_xc
+
+
 class ElectronicStates(models.Model):
     state_id = models.AutoField(primary_key=True)
-    species = models.ForeignKey(MolecularSpecies)
-    geom = models.ForeignKey(Geometries)
-    task = models.ForeignKey(Tasks)
-    bibliographies = models.ManyToManyField(Bibliography)
+    task = models.ForeignKey(Tasks, on_delete = models.CASCADE)
+    number = models.IntegerField()
+    name = models.CharField(max_length=50, blank=True)
+    bibliographies = models.ManyToManyField(Bibliography, 
+        through='ElectronicStatesBibliographies', 
+        through_fields=('electronicstates', 'bibliography'),
+    )
     total_energy = models.FloatField(null=True, blank=True)
     is_minimum = models.BooleanField(null=False)
-    rel_energy = models.FloatField(null=True, blank=True)
-    electronicstateenergy = models.ForeignKey("self", null=True, blank=True)
-    symmetry = models.TextField(blank=True)
-    multiplicity = models.IntegerField(null=True, blank=True)
+    rel_energy = models.FloatField(null=True, blank=True, verbose_name="Relative Energy")
+    electronicstateenergy = models.ForeignKey("self", null=True, blank=True, on_delete = models.SET_NULL)
+    symmetry = models.CharField(blank=True, max_length=50, verbose_name="State Symmetry")
+    multiplicity = models.IntegerField(null=True, blank=True, verbose_name="Electronic Spin Multiplicity")
     description = models.TextField(blank=True)
     time_stamp = models.DateTimeField(null=True, blank=True)
-    qual_index = models.IntegerField(null=True, blank=True)
+    qual_index = models.SmallIntegerField(null=True, blank=True, verbose_name="Quality Index", default=0)
     comments = models.TextField(blank=True)
-    #normalmodes = models.ManyToManyField(NormalMode)
+    time_exp = models.DateTimeField(null=True, blank=True)
+
     class Meta:
-        db_table = u'electronicstates'
-    def __unicode__(self):
+        db_table = 'electronicstates'
+    def __str__(self):
         returnstring = ""
         if self.total_energy:
             returnstring += "Total Energy: " + str(self.total_energy) + "; "
         if self.multiplicity:
             returnstring += "Multiplicity: " + str(self.multiplicity)
         return returnstring
-    
+    def countatoms(self):
+        return self.species.atoms.count()
+    def return_basissets_for_atoms(self):
+        #return a list of tuple (atom, basisset)
+        result = []
+        esset = self.task.elementspeciesbasisset_set.all()
+        for es_bs in esset.order_by('elementspecies__element').order_by('basisset'):
+            result.append(es_bs)
+        return result
+    def equal_basis_set(self, basissets_for_atoms):
+        mybasissets_for_atoms = self.return_basissets_for_atoms()
+        result = True
+        if len(mybasissets_for_atoms) == len(basissets_for_atoms):
+            for i in range(len(mybasissets_for_atoms)):
+                if mybasissets_for_atoms[i].elementspecies.element != basissets_for_atoms[i].elementspecies.element or mybasissets_for_atoms[i].basisset != basissets_for_atoms[i].basisset:
+                    result = False
+                    break
+        else:
+            return False
+        return result
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager()
     
 class RotationalConstants(models.Model):
     rot_id = models.AutoField(primary_key=True)
-    state = models.ForeignKey(ElectronicStates)
+    state = models.ForeignKey('ElectronicStates', on_delete=models.DO_NOTHING)
     a = models.FloatField(null=True, blank=True)
     b = models.FloatField(null=True, blank=True)
     c = models.FloatField(null=True, blank=True)
@@ -887,75 +1435,139 @@ class RotationalConstants(models.Model):
     nielsen_d_j = models.FloatField(null=True, blank=True)
     nielsen_r5 = models.FloatField(null=True, blank=True)
     nielsen_r6 = models.FloatField(null=True, blank=True)
-    bibliographies = models.ManyToManyField(Bibliography)
+    bibliographies = models.ManyToManyField('Bibliography',
+        through='RotationalConstantsBibliographies',
+        through_fields=('rotationalconstants', 'bibliography'),
+    )
     time_stamp = models.DateTimeField(null=True, blank=True)
-    qual_index = models.IntegerField(null=True, blank=True)
+    qual_index = models.IntegerField(null=True, blank=True, verbose_name = "Quality Index")
     comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
     class Meta:
-        db_table = u'rotationalconstants'
+        db_table = 'rotationalconstants'
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager()
 
-#class TheoryLevelsBibliographies(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    theorylevels = models.ForeignKey("TheoryLevels")
-#    bibliography = models.ForeignKey("Bibliography")
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.CharField(max_length=135, blank=True)
-#    class Meta:
-#        db_table = u'theory_levels_bibliographies'
+class TheoryLevelsBibliographies(models.Model):
+    id = models.AutoField(primary_key=True)
+    theorylevels = models.ForeignKey('TheoryLevels', on_delete=models.DO_NOTHING)
+    bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
+    class Meta:
+        db_table = 'theorylevels_bibliographies'
 
-#class VanDerWaals(models.Model):
-#    van_der_waals_id = models.IntegerField(primary_key=True)
-#    state_id_1 = models.ForeignKey("ElectronicStates", db_column='state_id_1', related_name = "state_9")
-#    state_id_2 = models.ForeignKey("ElectronicStates", db_column='state_id_2', related_name = "state_10")
-#    calc_group = models.ForeignKey("CalculationGroups")
-#    effective_freq = models.FloatField(null=True, blank=True)
-#    c6 = models.FloatField(null=True, blank=True)
-#    k = models.FloatField(null=True, blank=True)
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'van_der_waals'
+class VanDerWaals(models.Model):
+    vanderwaals_id = models.AutoField(primary_key=True)
+    state_id_1 = models.ForeignKey('ElectronicStates', db_column='state_id_1', related_name='state_id_1', on_delete=models.DO_NOTHING)
+    state_id_2 = models.ForeignKey('ElectronicStates', db_column='state_id_2', related_name='state_id_2', on_delete=models.DO_NOTHING)
+    task = models.ForeignKey('Tasks', on_delete=models.DO_NOTHING)
+    bibliographies = models.ManyToManyField('Bibliography')
+    effective_freq = models.FloatField(null=True, blank=True)
+    c6 = models.FloatField(null=True, blank=True)
+    k = models.FloatField(null=True, blank=True)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.IntegerField(null=True, blank=True, verbose_name = "Quality Index")
+    comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+    class Meta:
+        db_table = 'vanderwaals'
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager()
 
-#class VanDerWallsBibliographies(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    van_der_walls = models.ForeignKey("VanDerWaals")
-#    bibliography = models.ForeignKey("Bibliography")
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'van_der_walls_bibliographies'
+class VanDerWallsBibliographies(models.Model):
+    id = models.AutoField(primary_key= True)
+    vanderwalls = models.ForeignKey('VanDerWaals', on_delete=models.DO_NOTHING)
+    bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.IntegerField(null=True, blank=True, verbose_name = "Quality Index")
+    comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+    class Meta:
+        db_table = 'vanderwalls_bibliographies'
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager() 
 
 class VibrationalAnalysesAnarmonic(models.Model):
     vibanalysesanarmonic_id = models.AutoField(primary_key=True)
     polymode = models.TextField(blank=True)
-    state = models.ForeignKey(ElectronicStates)
-    task = models.ForeignKey(Tasks)
-    bibliographies = models.ManyToManyField(Bibliography)
+    state = models.ForeignKey('ElectronicStates', on_delete=models.DO_NOTHING)
+    task = models.ForeignKey('Tasks', on_delete=models.DO_NOTHING)
+    bibliographies = models.ManyToManyField('Bibliography',
+        through='VibrationalAnalysesAnarmonicBibliographies',
+        through_fields=('vibrationalanalysisanarmonic', 'bibliography'),
+    )
     time_stamp = models.DateTimeField(null=True, blank=True)
-    qual_index = models.IntegerField(null=True, blank=True)
+    qual_index = models.IntegerField(null=True, blank=True, verbose_name = "Quality Index")
     comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
     class Meta:
-        db_table = u'vibrationalanalysesanarmonic'
-            
-            
-class VibrationalAnalysesArmonic(models.Model):
-    vibanalysisarmonic_id = models.AutoField(primary_key=True)
-    state = models.ForeignKey(ElectronicStates)
-    task = models.ForeignKey(Tasks)
-    bibliographies = models.ManyToManyField(Bibliography)
+        db_table = 'vibrationalanalysesanarmonic'
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager()
+           
+class VibrationalAnalysesHarmonic(models.Model):
+    vibrationalanalysesharmonic_id = models.AutoField(primary_key=True)
+    state = models.ForeignKey(ElectronicStates, on_delete = models.CASCADE)
+    bibliographies = models.ManyToManyField(Bibliography, 
+        through='VibrationalAnalysesHarmonicBibliographies', 
+        through_fields=('vibrationalanalysesarmonic', 'bibliography'),
+    )
     time_stamp = models.DateTimeField(null=True, blank=True)
-    qual_index = models.IntegerField(null=True, blank=True)
+    qual_index = models.SmallIntegerField(null=True, blank=True, verbose_name="Quality Index", default=0)
     comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+
     class Meta:
-        db_table = u'vibrationalanalysesarmonic'
+        db_table = 'vibrationalanalysesharmonic'
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager()
+
+
+            
 
 
 class TabulatedVibrations(models.Model):
     vib_id = models.AutoField(primary_key=True) #Probably problem whit bigint
-    vibrationalanalysesarmonic = models.ForeignKey(VibrationalAnalysesArmonic)
+    vibrationalanalysesharmonic = models.ForeignKey('Vibrationalanalysesharmonic', on_delete=models.DO_NOTHING)
     sym_type = models.TextField(blank=True)
     frequency = models.FloatField(null=True, blank=True)
     ir_intensity = models.FloatField(null=True, blank=True)
@@ -966,43 +1578,180 @@ class TabulatedVibrations(models.Model):
     diff_mu_y = models.FloatField(null=True, blank=True)
     diff_mu_z = models.FloatField(null=True, blank=True)
     eigenvectors = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
     class Meta:
-        db_table = u'tabulatedvibrations'
-    def __unicode__(self):
+        db_table = 'tabulatedvibrations'
+    def __str__(self):
         return_string = ""
         if self.sym_type:
-            return_string += "sym_type: " + str(self.sym_type) + ";"
+            return_string += "sym_type: " + str(self.sym_type) + "; "
         if self.frequency:
-            return_string += "frequency: " + str(self.frequency) + ";"
+            return_string += "frequency: " + str(self.frequency) + "; "
         if self.alpha_a:
-            return_string += "alpha_a: " + str(self.alpha_a) + ";"
-            return_string += "alpha_b: " + str(self.alpha_b) + ";"
-            return_string += "alpha_c: " + str(self.alpha_c) + ";"
+            return_string += "alpha_a: " + str(self.alpha_a) + "; "
+            return_string += "alpha_b: " + str(self.alpha_b) + "; "
+            return_string += "alpha_c: " + str(self.alpha_c) + "; "
         if self.diff_mu_x:
-            return_string += "diff_mu_x: " + str(self.diff_mu_x) + ";"
-            return_string += "diff_mu_y: " + str(self.diff_mu_y) + ";"
-            return_string += "diff_mu_z: " + str(self.diff_mu_z) + ";"
+            return_string += "diff_mu_x: " + str(self.diff_mu_x) + "; "
+            return_string += "diff_mu_y: " + str(self.diff_mu_y) + "; "
+            return_string += "diff_mu_z: " + str(self.diff_mu_z) + "; "
         if return_string:
-            return return_string[:-1]
+            return return_string[:-2]
         else:
             return "Empty"
 
 
-#class VibrationalAnalysisBibliographies(models.Model):
-#    id = models.IntegerField(primary_key=True)
-#    vibrationalalalysis = models.ForeignKey("VibrationalAnalyses")
-#    bibliography = models.ForeignKey("Bibliography")
-#    time_stamp = models.DateTimeField(null=True, blank=True)
-#    qual_index = models.IntegerField(null=True, blank=True)
-#    comments = models.TextField(blank=True)
-#    class Meta:
-#        db_table = u'vibrational_analysis_bibliographies'
+class VibrationalanalysesharmonicBibliographies(models.Model):
+    id = models.AutoField(primary_key=True)
+    vibrationalanalysesarmonic = models.ForeignKey(VibrationalAnalysesHarmonic, on_delete = models.CASCADE)
+    bibliography = models.ForeignKey(Bibliography, on_delete = models.CASCADE)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.SmallIntegerField(null=True, blank=True, verbose_name="Quality Index", default=0)
+    comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+    
+    class Meta:
+        db_table = 'vibrationalanalysesharmonic_bibliographies' 
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager()
+
+        
+class VibrationalAnalysesAnarmonicBibliographies(models.Model):
+    id = models.AutoField(primary_key= True)
+    vibrationalanalysisanarmonic = models.ForeignKey('VibrationalAnalysesAnarmonic', on_delete=models.DO_NOTHING)
+    bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.IntegerField(null=True, blank=True, verbose_name = "Quality Index")
+    comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+    class Meta:
+        db_table = 'vibrationalanalysesanarmonic_bibliographies'
+    def now(self, force=False):
+        if force or not self.time_stamp:
+            self.time_stamp = cf.datatimenow()
+    def expire(self):
+        return cf.dataexpire(self)
+    def expired(self, timecheck = None):
+        return cf.checkexpired(self, timecheck)
+    expired.boolean = True
+    objects = models.Manager() # The default manager.
+    alive_objects = GenericModelNotExpiredManager()
 
 class ElementSpeciesBasisSet(models.Model):
     elementspecies_basisset_id = models.AutoField(primary_key= True)
-    basisset = models.ForeignKey(BasisSets)
-    task = models.ForeignKey(Tasks)
-    elementspecies = models.ForeignKey(ElementSpecies)
+    basisset = models.ForeignKey('BasisSets', on_delete=models.DO_NOTHING)
+    task = models.ForeignKey('Tasks', on_delete=models.DO_NOTHING)
+    elementspecies = models.ForeignKey('ElementSpecies', on_delete=models.DO_NOTHING)
     
     class Meta:
-        db_table = u'elementspecies_basisset'
+        db_table = 'elementspecies_basisset'
+
+
+#------------------------------------------------------------
+# Photoabsorption spectra (tables written by qchitool, only read here; only
+# the fields the node needs). Units in the database: eV, A^2, A^3.
+#------------------------------------------------------------
+
+TENSOR_COMPONENTS = ['%s_%s%s' % (part, i, j) for part in ('re', 'im') for i in 'xyz' for j in 'xyz']
+
+
+class CrossSectionAnalyses(models.Model):
+    """Spectrum computed from one set of time propagations ("raw" spectrum)."""
+    crosssectionanalyses_id = models.AutoField(primary_key=True)
+    state = models.ForeignKey(ElectronicStates, on_delete=models.DO_NOTHING)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.SmallIntegerField(null=True, blank=True, default=0)
+    comments = models.TextField(blank=True)
+    spectrum_settings = models.TextField(blank=True, default='')
+    time_exp = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'crosssectionanalyses'
+        managed = False
+
+
+class CrossSectionAnalysesBibliographies(models.Model):
+    id = models.AutoField(primary_key=True)
+    crosssectionanalyses = models.ForeignKey(CrossSectionAnalyses, on_delete=models.DO_NOTHING)
+    bibliography = models.ForeignKey(Bibliography, on_delete=models.DO_NOTHING)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'crosssectionanalyses_bibliographies'
+        managed = False
+
+
+class TabulatedCrossSections(models.Model):
+    cs_id = models.AutoField(primary_key=True)
+    crosssectionanalyses = models.ForeignKey(CrossSectionAnalyses, on_delete=models.DO_NOTHING)
+    number = models.IntegerField(null=True, blank=True)
+    energy = models.FloatField(null=True, blank=True)
+    avg_abs_coef = models.FloatField(null=True, blank=True)
+    re_alpha = models.FloatField(null=True, blank=True)
+    im_alpha = models.FloatField(null=True, blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'tabulatedcrosssections'
+        managed = False
+
+
+class TabulatedPolarizabilities(models.Model):
+    tp_id = models.AutoField(primary_key=True)
+    tabulatedcrosssections = models.ForeignKey(TabulatedCrossSections, on_delete=models.DO_NOTHING)
+    time_exp = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'tabulatedpolarizabilities'
+        managed = False
+
+
+class JoinedCrossSectionAnalyses(models.Model):
+    """Spectrum joined from two sets of propagations: without absorbing
+    boundaries at low energy, with a CAP above the ionisation energy."""
+    joined_id = models.AutoField(primary_key=True)
+    state = models.ForeignKey(ElectronicStates, on_delete=models.DO_NOTHING)
+    source = models.ForeignKey(CrossSectionAnalyses, on_delete=models.DO_NOTHING, related_name='joined_analyses')
+    source_cap = models.ForeignKey(CrossSectionAnalyses, on_delete=models.DO_NOTHING, null=True, blank=True,
+                                   related_name='joined_cap_analyses')
+    method = models.CharField(max_length=200, blank=True, default='')
+    ip = models.FloatField(null=True, blank=True)
+    join_from = models.FloatField(null=True, blank=True)
+    join_to = models.FloatField(null=True, blank=True)
+    cap_fwhm = models.FloatField(null=True, blank=True)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.SmallIntegerField(null=True, blank=True, default=0)
+    time_exp = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'joinedcrosssectionanalyses'
+        managed = False
+
+
+class JoinedCrossSections(models.Model):
+    jcs_id = models.AutoField(primary_key=True)
+    joined = models.ForeignKey(JoinedCrossSectionAnalyses, on_delete=models.DO_NOTHING)
+    number = models.IntegerField(null=True, blank=True)
+    energy = models.FloatField(null=True, blank=True)
+    avg_abs_coef = models.FloatField(null=True, blank=True)
+    re_alpha = models.FloatField(null=True, blank=True)
+    im_alpha = models.FloatField(null=True, blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'joinedcrosssections'
+        managed = False
+
+
+for _component in TENSOR_COMPONENTS:
+    for _model in (TabulatedPolarizabilities, JoinedCrossSections):
+        models.FloatField(null=True, blank=True).contribute_to_class(_model, _component)

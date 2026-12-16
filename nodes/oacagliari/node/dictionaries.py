@@ -9,63 +9,107 @@ RETURNABLES = {
 #'AtomMassNumber':'Atom.atomic_mass',
 #'AtomSymbol':'Atom.symbol',
 #'MethodDescription': 'Method.category',
-'MoleculeChemicalName':'Molecule.name',
-'MoleculeInchi':'Molecule.inchi',
-'MoleculeInchiKey':'Molecule.inchikey',
-'MoleculeIonCharge':'Molecule.charge',
-'MoleculeComment': 'Molecule.comments',
-'MoleculeMolecularWeight':'Molecule.molweight()',
-'MoleculeMolecularWeightUnit': u"amu",
+'MoleculeChemicalName':'MolecularSpecies.name',
+'MoleculeInchi':'MolecularSpecies.standard_inchi()',
+'MoleculeInchiKey':'MolecularSpecies.inchikey',
+'MoleculeIonCharge':'MolecularSpecies.charge',
+'MoleculeComment': 'MolecularSpecies.comments',
+'MoleculeMolecularWeight':'MolecularSpecies.molweight()',
+'MoleculeMolecularWeightUnit': "amu",
 #'MoleculeQnCase':'MoleQNs.',
-"MoleculeStateEnergyOrigin":"assuming zero at infinity",
-'MoleculeSpeciesID':'Molecule.pk',
-'MoleculeStateEnergy':'MoleculeState.total_energy',
+'MoleculeSpeciesID':'MolecularSpecies.pk',
+"MoleculeStateEnergyOrigin": 'MoleculeState.StateEnergyOrigin', #"assuming zero at infinity",
+'MoleculeStateEnergy':'MoleculeState.energy_cm', # set in queryfunc, from hartree
 'MoleculeStateEnergyMethod':'MoleculeState.energymethod', #kkk
 'MoleculeStateEnergyRef' : 'MoleculeState.StateEnergySourceRef', #kkk electronic state
-'MoleculeStateEnergyUnit':u'au', #TO CHANGE
+# repetitions of the same result (queryfunc.select_repetitions)
+'MoleculeStateEnergyComment': 'MoleculeState.energy_comment',
+'MoleculeStateEnergyEval': 'MoleculeState.energy_eval',
+'MoleculeStateEnergyEvalRecommended': 'MoleculeState.energy_eval_recommended',
+'MoleculeStateAuxillary' : 'MoleculeState.stateauxillary',
+
+'MoleculeStateEnergyUnit':'1/cm', # VAMDC dictionary unit; the database stores hartree
 'MoleculeStateDescription': 'MoleculeState.description',
 'MoleculeStateID':'MoleculeState.state_id',
-'MoleculeStoichiometricFormula':'Molecule.formula',
-'MoleculeStructure': "Molecule.molecularchemicalspecies",
+'MoleculeOrdinaryStructuralFormula':'MolecularSpecies.OrdinaryStructuralFormula()',
+'MoleculeStoichiometricFormula':'MolecularSpecies.formula',
+'MoleculeStructure': "MolecularSpecies.MoleculeStructures", # list, one per state
 'MoleculeStructureMethod': "MoleculeStructure.MoleculeStructureMethod", #kkk
 'MoleculeStructureSourceRef': "MoleculeStructure.MoleculeStructureSourceRef", #kkk electronic state
 
 #Normal Modes
-'MoleculeNormalModes': 'Molecule.NomalModes', #'Molecule.',
+'MoleculeNormalModes': 'MolecularSpecies.NomalModes', #'Molecule.',
 'MoleculeNormalModesMethod' : 'NormalMode.NormalModesMethod',
 'MoleculeNormalModesRef' : 'NormalMode.NormalModesSourceRef', #vibration analysis
 'MoleculeNormalModeElectronicState': 'NormalMode.electronicstate', #'Molecule.',
 'MoleculeNormalModePointGroupSymmetry': 'NormalMode.pointgroupsymmetry', #'Molecule.',
 'MoleculeNormalModeID' : 'NormalMode.normalmodeidtype',
 'MoleculeNormalModeHarmonicFrequency' : 'NormalMode.HarmonicFrequency',#[0].HarmonicFrequency
-'MoleculeNormalModeHarmonicFrequencyUnit' : u"MHz",
+'MoleculeNormalModeHarmonicFrequencyUnit' : "MHz",
 'MoleculeNormalModeIntensity' : 'NormalMode.intensity',
-'MoleculeNormalModeIntensityUnit' : u"km/mol", 
+'MoleculeNormalModeIntensityUnit' : "km/mol", 
 'MoleculeNormalModeDisplacementVectorX3' : 'NormalMode.displacementvectorsx',
 'MoleculeNormalModeDisplacementVectorY3' : 'NormalMode.displacementvectorsy',
 'MoleculeNormalModeDisplacementVectorZ3' : 'NormalMode.displacementvectorsz',
 'MoleculeNormalModeDisplacementVectorRef' : 'NormalMode.displacementvectorselementref',
-'MoleculeNormalModeDisplacementVectorsUnit' : '1/cm',
+'MoleculeNormalModeDisplacementVectorsUnit' : 'unitless', # normalised Cartesian displacements
 
-#'Sources' : 'Source' ,
-#'SourceAuthors':'Source.Authors',
+# Photoabsorption spectra (spectra.py): cross section as a process, polarizability
+# as parameters of the state
+'CrossSectionID': 'RadCros.id',
+'CrossSectionMethod': 'RadCros.method',
+'CrossSectionRef': 'RadCros.refs',
+'CrossSectionComment': 'RadCros.comment',
+'CrossSectionDescription': 'RadCros.description',
+'CrossSectionSpecies': 'RadCros.species_id',
+'CrossSectionState': 'RadCros.state_id',
+'CrossSectionX': 'RadCros.energies()',
+'CrossSectionXName': 'photon energy',
+'CrossSectionXUnit': 'eV',
+'CrossSectionY': 'RadCros.sigma()',
+'CrossSectionYName': 'photoabsorption cross section',
+'CrossSectionYUnit': 'Mb',
+'MoleculeStateParametersMethod': 'Parameter.method',
+'MoleculeStateParametersRef': 'Parameter.refs',
+'MoleculeStateParametersComment': 'Parameter.comment',
+'MoleculeStateParametersName': 'Parameter.name',
+'MoleculeStateParameterValueData': 'Parameter.value()',
+'MoleculeStateParameterValueDataUnit': 'au',
+'MoleculeStateParameterMatrix': 'Parameter.matrix()',
+'MoleculeStateParameterMatrixUnits': 'au',
+'MoleculeStateParameterMatrixRowRefs': 'Parameter.rows()',
+'MoleculeStateParameterMatrixColRefs': 'Parameter.columns',
+'MoleculeStateParameterMatrixNrows': 'Parameter.nrows()',
+'MoleculeStateParameterMatrixNcols': 'Parameter.ncols()',
+'MoleculeStateParameterMatrixForm': 'arbitrary',
+'MoleculeStateParameterMatrixValues': 'real',
+
+'Sources' : 'Source' ,
+"Authors" : "Author",
+'SourceAuthors':'Source.Authors',
 #'SourceCategory':'Source.category',
-'SourceID':'Source.bib_id',
-'SourceAuthorName':'Source.author',
-'SourceCategory':'Source.category',
-'SourcePageBegin':'Source.pages',
-'SourcePageEnd':'Source.pages',
-'SourceName':'Source.journal',
-'SourceTitle':'Source.title',
-'SourceURI':'Source.url',
-'SourceVolume':'Source.volume',
-'SourceYear':'Source.year',
+'SourceID':'Source.SourceID',
+'SourceAuthorName':'Source.author_list()',
+'SourceCategory':'Source.Category',
+'SourcePageBegin':'Source.PageBegin',
+'SourcePageEnd':'Source.PageEnd',
+'SourceName':'Source.SourceName',
+'SourceTitle':'Source.Title',
+'SourceURI':'Source.URI',
+'SourceDOI':'Source.DOI',
+'SourceArticleNumber':'Source.ArticleNumber',
+'SourceVolume':'Source.Volume',
+'SourceYear':'Source.Year',
 
 }
 
 
 
 RESTRICTABLES = { 
+# AsOfDate is handled by queryfunc.extract_time_window(), not as a filter on
+# this field: the entry declares the restrictable (VOSI capabilities) and
+# lets the initial syntax check of the query pass
+'AsOfDate':'time_stamp',
 #'AtomMass':'elementspecies__element__standard_atomic_weight',
 #'AtomMassNumber':'elementspecies__element__atomic_mass',
 #'AtomSymbol':'elementspecies__element__symbol',
@@ -73,11 +117,19 @@ RESTRICTABLES = {
 'Inchi':'inchi',
 'InchiKey':'inchikey',
 'IonCharge':'charge',
-'MoleculeStateEnergy':'electronicstates__total_energy',
-'MoleculeStateID':'electronicstates__state_id',
+# a state belongs to a molecule through its task
+'MoleculeStateEnergy':'tasks__electronicstates__total_energy',
+'MoleculeStateID':'tasks__electronicstates__state_id',
 'MoleculeStoichiometricFormula':'formula',
 #'MoleculeMolecularWeight':'totalmolweight',
-'MoleculeNormalModeHarmonicFrequency' : 'electronicstates__vibrationalanalysesarmonic__tabulatedvibrations__frequency',
-'MoleculeNormalModeIntensity' : 'electronicstates__vibrationalanalysesarmonic__tabulatedvibrations__ir_intensity',
+'MoleculeNormalModeHarmonicFrequency' : 'tasks__electronicstates__vibrationalanalysesharmonic__tabulatedvibrations__frequency',
+'MoleculeNormalModeIntensity' : 'tasks__electronicstates__vibrationalanalysesharmonic__tabulatedvibrations__ir_intensity',
 }
+
+
+
+# Do not edit or remove these three lines
+#from vamdctap.caselessdict import CaselessDict
+#RETURNABLES = CaselessDict(RETURNABLES)
+#RESTRICTABLES = CaselessDict(RESTRICTABLES)
 
