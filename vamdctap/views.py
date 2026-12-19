@@ -299,6 +299,10 @@ def sync(request):
     if tap.format != 'xsams' and hasattr(QUERYFUNC,'returnResults'):
         log.debug("using custom QUERYFUNC.returnResults(tap)")
         return QUERYFUNC.returnResults(tap)
+    # a node without returnResults() only writes XSAMS: another FORMAT is an
+    # error, rather than an XSAMS document under another name
+    if tap.format != 'xsams':
+        return tapServerError(status=400, errmsg='FORMAT=%s is not supported by this node, only XSAMS.' % tap.format)
 
     # otherwise, setup the results and build the XSAMS response here
     try: querysets = QUERYFUNC.setupResults(tap)
@@ -314,6 +318,21 @@ def sync(request):
         return response
 
     log.debug('Requestables: %s'%tap.requestables)
+
+    # HEAD: the headers only (counts, size, truncation), without building the
+    # document. Apache must pass HEAD as it is (WSGIMapHEADToGET Off), or the
+    # view sees a GET and the whole document is generated and thrown away.
+    if request.method == 'HEAD':
+        response = HttpResponse('', content_type='application/x-xsams+xml')
+        headers = querysets.get('HeaderInfo') or {}
+        headers["REQUEST-TOKEN"] = request.token
+        response = addHeaders(headers, request, response)
+        try:
+            if float(response['VAMDC-APPROX-SIZE']) == 0.0:
+                response.status_code = 204
+        except (KeyError, ValueError):
+            pass
+        return response
 
     if hasattr(QUERYFUNC,'customXsams'):
         log.debug("using QUERYFUNC.customXsams as generator")

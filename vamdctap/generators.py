@@ -521,7 +521,9 @@ def SelfSource(tap):
     result.append(escape(tap.fullurl))
     result.append('</UniformResourceIdentifier>')
     result.append('<ProductionDate>%s</ProductionDate>'%now.date().isoformat())
-    result.append('<Authors><Author><Name>N.N.</Name></Author></Authors>')
+    # the author of the database (setting SELF_SOURCE_AUTHOR), N.N. if unknown
+    result.append('<Authors><Author><Name>%s</Name></Author></Authors>'
+                  % escape(getattr(settings, 'SELF_SOURCE_AUTHOR', None) or 'N.N.'))
     result.append('</Source>')
     return ''.join(result)
 
