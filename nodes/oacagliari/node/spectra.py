@@ -33,8 +33,10 @@ AU_PER_A3 = 1.0 / BOHR_A ** 3
 TD_RUNS_TAG = "TD runs: "          # qchitool/parser/octopus/tdruns.py
 # checked on the stored data: sigma = (4 pi omega / c) Im(alpha)
 SIGN = " The imaginary part is positive for absorption: cross section = (4 pi omega / c) Im(alpha)."
-MB_PER_SPECTRUM = 0.2              # size in the output (MB): cross section and mean polarizability
-MB_PER_TENSOR = 1.0
+# size in the output (MB) of a cross section with its mean (and static)
+# polarizability: 0.09-0.17 MB measured in December 2026
+MB_PER_SPECTRUM = 0.15
+MB_PER_TENSOR = 0.6                # the complex tensors of a spectrum (measured 0.6 MB)
 
 
 def number(value, factor=1.0):

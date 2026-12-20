@@ -23,6 +23,7 @@ from . import dictionaries
 from . import models # this imports models.py from the same directory as this file
 from . import repetitions  # same file as qchitool/tools/repetitions.py
 from . import spectra
+from . import radtrans
 #from SOAPpy.wstools.WSDLTools import Element
 from django.db.models import Q, Exists, OuterRef, Prefetch
 
@@ -452,6 +453,27 @@ def builRef(id_ref):
 
 
 
+def name_q(name):
+    """Species with `name` among their names (stored as "Main; other; ...; "),
+    case-insensitive: the whole field, the first, a middle or the last name."""
+    name = name.strip()
+    return (Q(name__iexact=name) | Q(name__iexact=name + ';') | Q(name__istartswith=name + '; ')
+            | Q(name__icontains='; ' + name + ';') | Q(name__iendswith='; ' + name))
+
+
+def chemical_name_q(op, values):
+    """MoleculeChemicalName =, != or IN: compared with each of the names of a
+    species, not with the stored field (LIKE stays on the field)."""
+    if op == 'in':
+        values = [v for v in values if v not in ('(', ')', ',')]
+        q = Q(pk__in=[])
+        for v in values:
+            q |= name_q(v.strip('\'"'))
+        return q
+    value = values[0].strip('\'"') if values else ''
+    return ~name_q(value) if op in ('!=', '<>') else name_q(value)
+
+
 def data_scope(restrictable, window):
     """For a restrictable on the data of the tasks (state energy, frequencies...), the condition
     that the matching row belongs to a public task active in the window, in the same Q so that
@@ -472,10 +494,30 @@ def data_scope(restrictable, window):
     return q
 
 
+# Size of the XSAMS output, in MB, measured on the documents of the node
+# (December 2026): the normal modes are most of it, one Vector line of about
+# 65 bytes for each atom of each mode
+MB_PER_MOLECULE = 0.002
+MB_PER_STATE = 0.0025
+MB_PER_STRUCTURE = 0.006
+MB_PER_METHOD = 0.0007
+MB_PER_MODE_ATOM = 0.000065
+
+
+def max_size_mb():
+    """Largest answer, in MB (estimated): beyond it the molecules that do not
+    fit are left out and VAMDC-TRUNCATED gives the percentage returned."""
+    return float(getattr(settings, 'NODE_MAX_SIZE_MB', 30.0))
+
+
 def setupResults(sql, limit=1000):
     """
     This function is always called by the software.
+
+    For a HEAD request (sql.HTTPmethod) only the headers are needed: the
+    normal modes are counted, not read.
     """
+    counts_only = getattr(sql, 'HTTPmethod', None) == 'HEAD'
     # log the incoming query
     LOG(sql)
     result_sources = [] #Sources related to results
@@ -514,6 +556,8 @@ def setupResults(sql, limit=1000):
         for i, r in list(rs.items()):
             if i in asofdate_keys:
                 q = Q()  # always true: AsOfDate is only combined with AND
+            elif r[0] == 'MoleculeChemicalName' and r[1] in ('=', '!=', '<>', 'in'):
+                q = chemical_name_q(r[1], r[2:])
             else:
                 q = restriction2Q(r) & data_scope(r[0], window or models.TimeWindow())
             qdict[i] = q
@@ -550,18 +594,36 @@ def setupResults(sql, limit=1000):
     else: 
         percentage=None
     
-    # SELECT: no list means everything. A cross section refers to its state, which
-    # must be in the document too.
+    # SELECT: no list means everything. A cross section or a transition refers
+    # to its state, which must be in the document too. Asking for radiative
+    # transitions gives the IR fundamentals (radtrans.py) and, as before
+    # them (node version 8), the cross sections.
     requestables = getattr(sql, 'requestables', None)
+    if requestables and 'radiativetransitions' in requestables:
+        requestables.add('radiativecrosssections')
     if requestables and 'radiativecrosssections' in requestables:
         requestables.update(('molecules', 'moleculestates'))
     with_spectra = not requestables or 'moleculestates' in requestables
+    with_transitions = not requestables or 'radiativetransitions' in requestables
     cross_sections = []
+    transitions = []
+    ntransitions = 0
 
     nstates = 0
     selected = []  # molecules with at least one active electronic state
+    size_mb = 0.01  # header, self-reference Source, closing elements
+    max_mb = max_size_mb()
 
     for molecular_specie in molecularspecies:
+        if selected and size_mb >= max_mb:
+            # the answer is already as large as allowed: the remaining
+            # molecules are left out (VAMDC-TRUNCATED below)
+            truncated_at = len(selected)
+            break
+        nmethods = len(methods)
+        nspectra = len(cross_sections)
+        mode_atoms = 0
+        nfundamentals = 0
         molecular_specie.States = list(models.ElectronicStates.objects.filter(task__species=molecular_specie)
                                        .filter(models.active_filter(models.ElectronicStates, w))
                                        .filter(models.active_filter(models.Tasks, w, prefix='task__'))
@@ -668,9 +730,22 @@ def setupResults(sql, limit=1000):
                                 result_sources.append(source)
                         methods.append(new_method)
     
-                    for tab in models.active(vibration_analyses_armonic[0].tabulatedvibrations_set.all(), w):
+                    modes = models.active(vibration_analyses_armonic[0].tabulatedvibrations_set.all(), w)
+                    if counts_only:
+                        mode_atoms += modes.count() * len(elementlist)
+                        if with_transitions:
+                            nfundamentals += radtrans.count_fundamentals(modes)
+                        continue
+                    if with_transitions:
+                        new = radtrans.fundamentals(modes, state.state_id, molecular_specie.pk, nmMethod,
+                                                    NormalModeSourceRef, dictionaries.RETURNABLES['NodeID'])
+                        transitions.extend(new)
+                        nfundamentals += len(new)
+                    for tab in modes:
                         normalmode = models.NormalMode(tab.pk, tab.frequency, tab.ir_intensity, tab.sym_type, tab.eigenvectors, state.state_id, elementlist, nmMethod, NormalModeSourceRef)
                         normalmodelist.append(normalmode)
+                        if normalmode.displacementvectors:
+                            mode_atoms += len(elementlist)
                 
 
         molecular_specie.MoleculeStructures = structures
@@ -678,6 +753,15 @@ def setupResults(sql, limit=1000):
             molecular_specie.NormalModes = normalmodelist
         nstates += len(molecular_specie.States)
         molecular_specie.comments = str(molecular_specie.comments) 
+        ntransitions += nfundamentals
+        size_mb += (MB_PER_MOLECULE + MB_PER_STATE * len(molecular_specie.States)
+                    + MB_PER_STRUCTURE * len(structures) + MB_PER_METHOD * (len(methods) - nmethods)
+                    + MB_PER_MODE_ATOM * mode_atoms
+                    + radtrans.MB_PER_TRANSITION * nfundamentals
+                    + sum(spectra.MB_PER_SPECTRUM + (spectra.MB_PER_TENSOR if s.tensor else 0)
+                          for s in cross_sections[nspectra:]))
+    else:
+        truncated_at = None
 
     # Through the transition-matches, use our helper functions to extract 
     # all the relevant database data for our query. 
@@ -689,10 +773,15 @@ def setupResults(sql, limit=1000):
     nmolecules = len(molecularspecies)
     nspecies = nmolecules
 
+    if not molecularspecies:
+        # nothing to return: 204, without counts or a Last-Modified date
+        return {}
     if molecularspecies:
-        size_estimate='%.2f'%(nmolecules*0.0014 + 0.01 + sum(
-            spectra.MB_PER_SPECTRUM + (spectra.MB_PER_TENSOR if s.tensor else 0) for s in cross_sections))
+        size_estimate = '%.2f' % size_mb
     else: size_estimate='0.00'
+    if truncated_at is not None:
+        # percentage of the matching molecules that are returned
+        percentage = '%.1f' % (100.0 * truncated_at / nmolecularspecies)
 
     headerinfo={\
             'TRUNCATED':percentage,
@@ -701,8 +790,9 @@ def setupResults(sql, limit=1000):
             'COUNT-STATES':nstates,
             'COUNT-MOLECULES': nmolecules,
             'COUNT-SPECIES':nspecies,
-            'COUNT-RADIATIVE':len(cross_sections) if (
-                not requestables or 'radiativecrosssections' in requestables) else 0,
+            'COUNT-RADIATIVE':(len(cross_sections) if (
+                not requestables or 'radiativecrosssections' in requestables) else 0)
+                + (ntransitions if with_transitions else 0),
             'APPROX-SIZE':size_estimate,
             }
     if events:
@@ -713,6 +803,7 @@ def setupResults(sql, limit=1000):
     return {"Molecules" : molecularspecies,
             "Methods" : methods,
             "RadCross" : cross_sections,
+            "RadTrans" : transitions,
             'Sources':result_sources,
             'HeaderInfo':headerinfo,
            }
