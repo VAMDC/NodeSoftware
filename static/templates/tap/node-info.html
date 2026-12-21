@@ -1,14 +1,69 @@
-<html>
+<!DOCTYPE html>
+<html lang="en">
 <head>
-<title>
-TAP-VAMDC node 
-</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ TITLE }}</title>
+<style>
+  body { font-family: sans-serif; max-width: 60em; margin: 2em auto; padding: 0 1em; line-height: 1.4; color: #222; }
+  h1 { font-size: 1.6em; margin-bottom: 0.2em; }
+  h2 { font-size: 1.2em; margin-top: 1.6em; border-bottom: 1px solid #ccc; }
+  code, .query { font-family: monospace; }
+  .ok { color: #0a6b2d; font-weight: bold; }
+  .down { color: #a40000; font-weight: bold; }
+  table { border-collapse: collapse; }
+  td, th { text-align: left; padding: 0.2em 1em 0.2em 0; vertical-align: top; }
+  details ul { columns: 3 16em; font-family: monospace; font-size: 0.9em; }
+  footer { margin-top: 3em; font-size: 0.85em; color: #666; }
+</style>
 </head>
 <body>
-<h2>TAP-VAMDC node</h2>
-<p>This is the VAMDC node <strong>{{nodename}}</strong>.</p>
-<p>Starting point for registry is the <a href='{{baseurl}}/capabilities'>capabilities</a> endpoint.</p>
-<p>TAP requests should be addressed to the <a href='{{baseurl}}/sync'>TAP sync</a> endpoint.</p>
-<p>Service operation can be monitored through <a href='{{baseurl}}availability'>availability</a> endpoint.</p>
+<h1>{{ TITLE }}</h1>
+{% if DESCRIPTION %}<p>{{ DESCRIPTION }}</p>{% endif %}
+<p>This is a node of the <a href="https://vamdc.org/">Virtual Atomic and Molecular Data Centre</a>
+(VAMDC): it answers queries in the VAMDC-TAP protocol and returns the data as XSAMS documents.
+This page is meant for people; programs use the endpoints listed below.</p>
+{% if LINKS %}<ul>{% for label, url in LINKS %}<li><a href="{{ url }}">{{ label }}</a></li>{% endfor %}</ul>{% endif %}
+
+<h2>Status</h2>
+<p>{% if ok %}<span class="ok">available</span>{% else %}<span class="down">not available</span>{% endif %}: {{ message }}</p>
+
+<h2>Service</h2>
+<table>
+<tr><th>Node ID</th><td><code>{{ NODEID }}</code></td></tr>
+<tr><th>Access URL</th><td><code>{{ accessURL }}</code></td></tr>
+{% for mirror in MIRRORS %}<tr><th>Mirror</th><td><a href="{{ mirror }}"><code>{{ mirror }}</code></a></td></tr>{% endfor %}
+<tr><th>Standards</th><td>VAMDC {{ STANDARDS_VERSION }}</td></tr>
+<tr><th>Software</th><td>{{ SOFTWARE_VERSION }}</td></tr>
+</table>
+<p>Endpoints (machine-readable XML):
+<a href="capabilities">capabilities</a>,
+<a href="availability">availability</a>,
+<a href="tables">tables</a>;
+queries go to <code>sync</code>.</p>
+
+{% if QUERIES %}
+<h2>Sample queries</h2>
+<p>Each link runs the query and downloads the XSAMS document.</p>
+<ul>{% for q in QUERIES %}<li><a class="query" href="{{ q.url }}">{{ q.query }}</a></li>{% endfor %}</ul>
+{% endif %}
+
+<h2>Query keywords</h2>
+<details>
+<summary>{{ RESTRICTABLES|length }} restrictables (usable in the WHERE clause)</summary>
+<ul>{% for r in RESTRICTABLES %}<li>{{ r }}</li>{% endfor %}</ul>
+</details>
+<details>
+<summary>{{ RETURNABLES|length }} returnables (filled in the XSAMS output)</summary>
+<ul>{% for r in RETURNABLES %}<li>{{ r }}</li>{% endfor %}</ul>
+</details>
+
+{% if APPS %}
+<h2>Applications</h2>
+<ul>{% for app in APPS %}<li>{{ app }}</li>{% endfor %}</ul>
+{% endif %}
+
+<footer>VAMDC NodeSoftware. The query language is described in the
+<a href="https://vamdc-standards.readthedocs.io/">VAMDC standards</a>.</footer>
 </body>
 </html>
