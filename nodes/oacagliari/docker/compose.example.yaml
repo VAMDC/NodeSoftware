@@ -1,0 +1,65 @@
+# Example: the VAMDC node of OA Cagliari (PAH database) with docker compose,
+# reduced from the stack we run in production (which also has the QchiTool web
+# site, sharing the same database, and a usage-statistics service).
+# See README.md. Before "docker compose -f compose.example.yaml up -d":
+#   - secrets/vamdcsecrets.py  from vamdcsecrets.example.py
+#   - secrets/db-users.sql     from db-users.example.sql
+#   - optionally a .env file next to this one (VAMDC_* variables below)
+# The database starts with the schema only: load your data (a mysqldump) into
+# the volume, see README.md.
+
+services:
+
+  vamdc-pah:
+    image: gmulas/vamdc-pah-dev:${IMAGE_TAG:-latest}
+    environment:
+      # Django DEBUG, off unless "1"
+      - VAMDC_DEBUG=${VAMDC_DEBUG:-0}
+      # notify the VAMDC Query Store of every answered data query: "1" only
+      # on public servers
+      - VAMDC_QUERY_STORE=${VAMDC_QUERY_STORE:-0}
+      # mirrors of the node, comma-separated, announced as further accessURLs
+      # in the VOSI capabilities (on the primary node only)
+      - VAMDC_MIRRORS=${VAMDC_MIRRORS:-}
+    ports:
+      # plain http, for the reverse proxy on the host only
+      - "127.0.0.1:8080:80"
+    networks:
+      - vamdc
+    volumes:
+      - vamdc-logs:/var/log/apache2
+    secrets:
+      - source: vamdc-settings
+        target: /var/www/wsgi/VAMDC/nodes/oacagliari/vamdcsecrets.py
+    restart: always
+
+  # the service name is the database host written in settings_docker.py
+  mariadb-qchitool-pah-dev:
+    image: gmulas/mariadb-qchitool-pah-dev:${IMAGE_TAG:-latest}
+    environment:
+      # InnoDB buffer pool (e.g. 2G or 4G); empty = MariaDB default, 128M
+      - MARIADB_INNODB_BUFFER_POOL_SIZE=${MARIADB_INNODB_BUFFER_POOL_SIZE:-}
+    networks:
+      - vamdc
+    volumes:
+      - vamdc-db:/var/lib/mysql
+    secrets:
+      # database user and password, created at every start (start-mariadb.sh)
+      - source: db-users
+        target: db-users.sql
+    restart: always
+
+networks:
+  vamdc:
+
+# The data live in the volumes, not in the images: pulling new images and
+# recreating the containers does not touch them.
+volumes:
+  vamdc-db:
+  vamdc-logs:
+
+secrets:
+  vamdc-settings:
+    file: ./secrets/vamdcsecrets.py
+  db-users:
+    file: ./secrets/db-users.sql

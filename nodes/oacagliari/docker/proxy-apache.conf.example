@@ -1,0 +1,27 @@
+# Reverse proxy on the host (Apache), in front of the node container published
+# on 127.0.0.1:8080. Modules: proxy, proxy_http, headers, ssl. See README.md
+# for what each line is for.
+
+<VirtualHost *:443>
+    ServerName vamdc.example.org
+    SSLEngine on
+    SSLCertificateFile    /etc/letsencrypt/live/vamdc.example.org/fullchain.pem
+    SSLCertificateKeyFile /etc/letsencrypt/live/vamdc.example.org/privkey.pem
+    ProxyRequests Off
+    ProxyPreserveHost On
+    ProxyTimeout 600
+    RequestHeader set X-Forwarded-Proto "https"
+    ProxyPass        / http://127.0.0.1:8080/
+    ProxyPassReverse / http://127.0.0.1:8080/
+</VirtualHost>
+
+# http too, without a redirect to https: the registry and some clients use it
+<VirtualHost *:80>
+    ServerName vamdc.example.org
+    ProxyRequests Off
+    ProxyPreserveHost On
+    ProxyTimeout 600
+    RequestHeader set X-Forwarded-Proto "http"
+    ProxyPass        / http://127.0.0.1:8080/
+    ProxyPassReverse / http://127.0.0.1:8080/
+</VirtualHost>
