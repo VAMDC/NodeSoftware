@@ -56,6 +56,9 @@ REQUESTABLES = [req.lower() for req in [\
  'States'] ]
 
 
+# required by VAMDC-TAP since v12.07, which forbids text/xml for XSAMS
+XSAMS_MIMETYPE = 'application/x-xsams+xml'
+
 def allowCORS(response):
     """ Browser clients (portals, validators) can only read responses with this header """
     response['Access-Control-Allow-Origin'] = '*'
@@ -341,7 +344,7 @@ def sync(request):
     # document. Apache must pass HEAD as it is (WSGIMapHEADToGET Off), or the
     # view sees a GET and the whole document is generated and thrown away.
     if request.method == 'HEAD':
-        response = HttpResponse('', content_type='application/x-xsams+xml')
+        response = HttpResponse('', content_type=XSAMS_MIMETYPE)
         headers = querysets.get('HeaderInfo') or {}
         headers["REQUEST-TOKEN"] = request.token
         response = addHeaders(headers, request, response)
@@ -367,12 +370,7 @@ def sync(request):
             return
 
     log.debug('Generator set up, handing it to HttpResponse.')
-    # VAMDC-TAP: XSAMS documents are served as application/x-xsams+xml
-    if str(tap.format).lower() == 'xsams':
-        content_type = 'application/x-xsams+xml'
-    else:
-        content_type = 'text/xml'
-    response=StreamingHttpResponse(safe_generator(),content_type=content_type)
+    response=StreamingHttpResponse(safe_generator(),content_type=XSAMS_MIMETYPE)
     response['Content-Disposition'] = 'attachment; filename=%s-%s.%s'%(NODEID,
         datetime.datetime.now().isoformat(), tap.format)
 

@@ -5,7 +5,14 @@
 
 your.server {
     handle_path /yournode/* {
-        encode gzip
+        # Caddy's default list of compressible types lacks the XSAMS one
+        encode gzip {
+            match {
+                header Content-Type text/*
+                header Content-Type application/xml*
+                header Content-Type application/x-xsams+xml*
+            }
+        }
         reverse_proxy unix//run/yournode/gunicorn.sock {
             transport http {
                 # large queries take minutes; match gunicorn's -t

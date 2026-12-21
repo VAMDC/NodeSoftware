@@ -331,19 +331,20 @@ class TestTagMakers(TestGen):
                          '<Broadening name="test" methodRef="MTestNode-ex" envRef="ETestNode-test"><Comments>Comment</Comments><Lineshape name=""><LineshapeParameter name="TestType" methodRef="MTestNode-ex"><Comments>Comment</Comments><SourceRef>BTestNode-ref1</SourceRef><Value units="K">1</Value><Accuracy>0.1</Accuracy></LineshapeParameter><LineshapeParameter name="TestType" methodRef="MTestNode-ex"><Comments>Comment</Comments><SourceRef>BTestNode-ref2</SourceRef><Value units="K">2</Value><Accuracy>0.1</Accuracy></LineshapeParameter><LineshapeParameter name="TestType" methodRef="MTestNode-ex"><Comments>Comment</Comments><SourceRef>BTestNode-ref1</SourceRef><Value units="K">3</Value><Accuracy>0.1</Accuracy></LineshapeParameter></Lineshape></Broadening>')
 
     def test_makeDataSeriesType(self):
-        odict, kdict = self.dicts_for_primarytype("Test",extra={"TestParameter":"test","TestID":42,"TestUnits":"K"})
-        odict2, kdict2 = self.dicts_for_primarytype("TestLinear",extra={"TestLinearInitial":2,"TestLinearIncrement":0.2,"TestLinearCount":5, "TestLinearUnits":"K"})
-        odict3, kdict3 = ({"test":[1,2,3,4,5],"n":5,"lineara0":3,"lineara1":2,"datafile":"datafile","errorlist":[0,1,0.2],"errorn":2,"errorlistunits":"K","testerror":0.5},
-                          {"Test":"Test.test","TestLinearA0":"Test.lineara0","TestLinearA1":"Test.lineara1","TestDataFile":"Test.datafile","TestErrorList":"Test.errorlist",
-                           "TestErrorListN":"Test.errorn","TestErrorListUnits":"Test.errorlistunits","TestError":"Test.testerror"})
-        odict.update(odict2)
-        odict.update(odict3)
-        kdict.update(kdict2)
-        kdict.update(kdict3)
-        G = self.G(odict, kdict)
-        self.assertXMLEqual(generators.makeDataSeriesType("testtag", "Test", G),
-                         '<testtag methodRef="MTestNode-TestMethod" parameter="TestParameter" id="TestNode-42"><Comments>TestComment</Comments><SourceRef>BTestNode-ref1</SourceRef><SourceRef>BTestNode-ref2</SourceRef><DataList count=\'\'>1 2 3 4 5</DataList><LinearSequence methodRef="MTestNode-TestMethod" count="5" units="K" initial="2" increment="0.2"><Comments>TestComment</Comments><SourceRef>BTestNode-ref1</SourceRef><SourceRef>BTestNode-ref2</SourceRef></LinearSequence><DataFile>datafile</DataFile><ErrorList n=\'2\' units=\'K\'>0 1 0.2</ErrorList><Error>0.5</Error></testtag>')
+        # XSAMS DataSeriesType: one of DataList, LinearSequence or DataFile, errors in Accuracy
+        odict, kdict = self.dicts_for_primarytype("Test",extra={"TestName":"energy","TestUnit":"eV",
+            "Test":[1,2,3,4,5],"TestLinearInitial":2,"TestLinearIncrement":0.2,"TestLinearCount":5,
+            "TestDataFile":"datafile","TestErrorList":[0,1,0.2],"TestError":0.5})
+        self.assertXMLEqual(generators.makeDataSeriesType("testtag", "Test", self.G(odict, kdict)),
+            '<testtag methodRef="MTestNode-TestMethod" parameter="energy" units="eV"><Comments>TestComment</Comments><SourceRef>BTestNode-ref1</SourceRef><SourceRef>BTestNode-ref2</SourceRef><DataList count="5">1 2 3 4 5</DataList><Accuracy><ErrorList count="3">0 1 0.2</ErrorList></Accuracy></testtag>')
 
+        odict.update(Test=None, TestErrorList=None)
+        self.assertXMLEqual(generators.makeDataSeriesType("testtag", "Test", self.G(odict, kdict)),
+            '<testtag methodRef="MTestNode-TestMethod" parameter="energy" units="eV"><Comments>TestComment</Comments><SourceRef>BTestNode-ref1</SourceRef><SourceRef>BTestNode-ref2</SourceRef><LinearSequence count="5" initial="2" increment="0.2"/><Accuracy><ErrorValue>0.5</ErrorValue></Accuracy></testtag>')
+
+        odict.update(TestLinearInitial=None, TestError=None)
+        self.assertXMLEqual(generators.makeDataSeriesType("testtag", "Test", self.G(odict, kdict)),
+            '<testtag methodRef="MTestNode-TestMethod" parameter="energy" units="eV"><Comments>TestComment</Comments><SourceRef>BTestNode-ref1</SourceRef><SourceRef>BTestNode-ref2</SourceRef><DataFile>datafile</DataFile></testtag>')
 
 class TestMainXSAMS(TestGen):
     """

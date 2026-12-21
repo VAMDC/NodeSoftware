@@ -971,14 +971,23 @@ def XsamsMCSBuild(Molecule):
         # a single object with a CML() method (the original NodeSoftware
         # behaviour); a missing returnable comes back as a string
         structures = [structures] if hasattr(structures, 'CML') else []
+    stateIDs = None
     for structure in structures:
         # several structures (one per electronic state) are allowed by XSAMS:
         # each one may carry electronicStateRef, methodRef and SourceRefs
+        state = getattr(structure, 'electronicStateRef', None)
+        if state:
+            if stateIDs is None:
+                stateIDs = {str(GetValue('MoleculeStateID', MoleculeState=s))
+                            for s in makeiter(getattr(Molecule, 'States', None))}
+            # electronicStateRef is an IDREF: without its state (e.g. states
+            # not requested) it would make the document invalid
+            if str(state) not in stateIDs:
+                continue
         cont, ret = checkXML(structure, 'CML')
         if cont:
             attrs = ''
             method = getattr(structure, 'methodRef', None)
-            state = getattr(structure, 'electronicStateRef', None)
             if method: attrs += ' methodRef="M%s-%s"' % (NODEID, method)
             if state: attrs += ' electronicStateRef="S%s-%s"' % (NODEID, state)
             yield '<MoleculeStructure%s>' % attrs
@@ -2094,8 +2103,6 @@ def Xsams(tap, HeaderInfo=None, Sources=None, Methods=None, Functions=None,
         for Molecule in Molecules:
             Molecule.States = []
             Molecule.NormalModes = []
-            # structures refer to the states (electronicStateRef)
-            Molecule.MoleculeStructures = []
 
     if not requestables or 'sources' in requestables:
         log.debug('Working on Sources.')

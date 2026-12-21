@@ -112,7 +112,9 @@ apache2``.
 Apache can alternatively run the node's code itself with *mod_wsgi*, without
 gunicorn. We do not recommend that any more: the node can then not be
 restarted without Apache, and has to run on the Python version that mod_wsgi was
-built for.
+built for. If you do, set ``WSGIMapHEADToGET Off``: by default mod_wsgi turns
+a HEAD request into a GET, so the node builds the whole document only for it to
+be thrown away.
 
 Checking the deployed node
 --------------------------------
@@ -124,6 +126,9 @@ From any machine::
 
 The second command sends a HEAD request, which only returns the statistics
 headers (`VAMDC-COUNT-...`) and is therefore quick. Check that the
+``curl -sI -H 'Accept-Encoding: gzip' ...`` of a data query shows
+``Content-Type: application/x-xsams+xml`` and ``Content-Encoding: gzip``.
+Check that the
 `accessURL` in https://your.server/yournode/tap/capabilities is your public
 address; if not, set ``DEPLOY_URL``.
 

@@ -11,6 +11,30 @@ Changelog
 December 2026
 ---------------------
 
+**XSAMS is now served as application/x-xsams+xml. Update your web server's
+compression settings!** The VAMDC-TAP standard requires this MIME type since
+v12.07 and forbids ``text/xml`` for XSAMS, but the NodeSoftware sent
+``text/xml`` until now. Front-end servers usually compress only the types they
+are told to, so add ``application/x-xsams+xml`` to ``AddOutputFilterByType
+DEFLATE`` (Apache), ``gzip_types`` (nginx) or the ``encode`` matcher (Caddy), as
+in the ExampleNode's files, or the documents go out uncompressed, about eight
+times larger. A HEAD request to /sync now returns the statistics headers
+without building the document (with mod_wsgi, set ``WSGIMapHEADToGET Off``),
+and a FORMAT other than XSAMS is an error unless the node has
+*returnResults()*.
+
+XSAMS output fixes, mostly from the OA-Cagliari PAH node (Giacomo Mulas): the
+data series of cross sections (*DataList*, *LinearSequence* or *DataFile*, errors
+in *Accuracy*; the ``parameter`` attribute now comes from the *...Name*
+keyword), their band assignments, and the *Parameters* of molecular states
+(keywords as in the dictionary) follow the schema. *MoleculeStructure* may be a
+list, e.g. one geometry per electronic state; a structure whose
+*electronicStateRef* points to a state not in the document is left out.
+Optional new settings and hooks: *SELF_SOURCE_AUTHOR* (the author of the
+self-reference Source) and *tap.selfsource_comments*. ``select processes``
+includes the radiative cross sections. Last-Modified is right for time-zone
+aware dates.
+
 **Check the accessURL in your capabilities.** Without *DEPLOY_URL* the node
 used to advertise ``http://`` even when served over https, and behind some
 proxies an internal host name. Several nodes did. The address is now built with
