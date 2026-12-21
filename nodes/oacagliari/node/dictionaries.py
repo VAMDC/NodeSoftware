@@ -171,6 +171,11 @@ RESTRICTABLES = {
 # Method id M<NodeID>-harmonicN in the output (queryfunc.harmonic_method_q);
 # only this form is accepted, other Method ids match nothing
 'MethodID' : 'tasks__electronicstates__vibrationalanalysesharmonic__vibrationalanalysesharmonic_id',
+# SearchScope = 'all': the restrictions on states and normal modes match every
+# active public row, and the answer exports all of them; default 'exported':
+# only the rows the answer exports (queryfunc.extract_search_scope). Handled
+# there, as AsOfDate; the entry declares the restrictable
+'SearchScope': 'time_stamp',
 }
 
 

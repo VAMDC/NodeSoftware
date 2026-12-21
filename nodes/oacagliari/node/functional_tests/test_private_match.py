@@ -30,11 +30,16 @@ multi = (M.Tasks.objects.filter(time_exp__isnull=True).values("species_id").anno
 es = None
 for cand in (M.ElectronicStates.objects.filter(task__time_exp__isnull=True, time_exp__isnull=True,
                                                total_energy__isnull=False, task__species_id__in=list(multi))
-             .select_related("task").order_by("pk")):
+             .select_related("task__species").order_by("pk")):
     # its energy must be its own (a repetition has the same energy)
-    if not M.ElectronicStates.objects.filter(task__species_id=cand.task.species_id,
-                                             total_energy__gt=cand.total_energy - 3e-6,
-                                             total_energy__lt=cand.total_energy + 3e-6).exclude(pk=cand.pk).exists():
+    if M.ElectronicStates.objects.filter(task__species_id=cand.task.species_id,
+                                         total_energy__gt=cand.total_energy - 3e-6,
+                                         total_energy__lt=cand.total_energy + 3e-6).exclude(pk=cand.pk).exists():
+        continue
+    # and exported: by default a restriction matches only the exported states
+    # (test_search_scope.py)
+    answer = results("select * where InchiKey = '%s'" % cand.task.species.inchikey)[0]
+    if any(getattr(s, "state_id", None) == cand.pk for m in answer.get("Molecules", []) for s in m.States):
         es = cand
         break
 sid = es.task.species_id

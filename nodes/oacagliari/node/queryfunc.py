@@ -28,7 +28,7 @@ import datetime
 from itertools import chain
 from django.conf import settings
 from django.utils import timezone
-from vamdctap.sqlparse import splitWhere, mergeQwithLogic, restriction2Q
+from vamdctap.sqlparse import splitWhere, restriction2Q
 
 
 from . import dictionaries
@@ -646,6 +646,186 @@ def harmonic_note(analysis, best, others):
     return text + "\n"
 
 
+# Which data a restriction on the results of the calculations (state
+# energies, normal-mode frequencies and intensities) is matched against:
+# - by default ('exported') only the data that the answer exports: the best
+#   repetition of each group of states and the best harmonic analysis of each
+#   state, plus the states and analyses named with MoleculeStateID or
+#   MethodID. A species is never returned for a value that is not in its
+#   answer;
+# - with SearchScope = 'all', every active public row, and then the answer
+#   exports every state and every harmonic analysis of the matching species,
+#   so that the data that made a species match are in the answer.
+SCOPE_EXPORTED = 'exported'
+SCOPE_ALL = 'all'
+SEARCH_SCOPE = 'SearchScope'
+
+
+def extract_search_scope(logic, rs):
+    """Find the SearchScope restriction among the parsed restrictions.
+
+    Args:
+        logic: the logical tokens of the WHERE clause, from ``splitWhere``.
+        rs: dict of the parsed restrictions.
+
+    Returns:
+        tuple: ``(scope, keys)``: ``'exported'`` (the default) or ``'all'``,
+        and the keys of ``rs`` that hold SearchScope (not filters on the
+        molecules).
+
+    Raises:
+        ValueError: SearchScope used with OR or NOT, with another operator
+            than ``=``, with another value, or twice with different values.
+    """
+    keys = [k for k, r in rs.items() if isinstance(r, (list, tuple)) and r and r[0] == SEARCH_SCOPE]
+    if not keys:
+        return SCOPE_EXPORTED, []
+    if any(str(token).lower() in ('or', 'not') for token in logic):
+        raise ValueError("SearchScope can only be combined with the other restrictions using AND")
+    scopes = set()
+    for k in keys:
+        op, values = rs[k][1], [str(v).strip('\'"').lower() for v in rs[k][2:]]
+        if op != '=' or len(values) != 1 or values[0] not in (SCOPE_EXPORTED, SCOPE_ALL):
+            raise ValueError("SearchScope: use SearchScope = 'exported' (the default) or SearchScope = 'all'")
+        scopes.add(values[0])
+    if len(scopes) > 1:
+        raise ValueError("SearchScope given twice with different values")
+    return scopes.pop(), keys
+
+
+def on_task_results(restrictable):
+    """True for a restrictable on the results of a calculation (states, modes)."""
+    return dictionaries.RESTRICTABLES.get(restrictable, "").startswith("tasks__electronicstates__")
+
+
+def exported_scope(restrictable, state_ids, analysis_ids):
+    """Limit a restriction on the results of a calculation to the exported rows.
+
+    Combined in the same Q as the restriction, so that Django applies it to
+    the same joined row (as :func:`data_scope`).
+
+    Args:
+        restrictable: the name of the restrictable.
+        state_ids: ids of the stored states exported for the species.
+        analysis_ids: ids of the harmonic analyses exported for the species.
+
+    Returns:
+        django.db.models.Q
+    """
+    if not on_task_results(restrictable):
+        return Q()
+    q = Q(tasks__electronicstates__state_id__in=state_ids)
+    if "__vibrationalanalysesharmonic__" in dictionaries.RESTRICTABLES[restrictable]:
+        q &= Q(tasks__electronicstates__vibrationalanalysesharmonic__vibrationalanalysesharmonic_id__in=analysis_ids)
+    return q
+
+
+def on_species(q):
+    """A condition on the rows of a species, as one EXISTS on the species.
+
+    Django applies the conditions of one ``filter()`` on a multi-valued
+    relation (tasks, states, normal modes) to the same joined row, but the
+    negation of such a Q is not "no row satisfies all of them": NOT would
+    exclude a species with a row satisfying one condition and another row
+    satisfying the other (a private or non-exported row, for example). As an
+    EXISTS subquery the negation means "no row satisfies it"; used by
+    :func:`merge_logic` for the negated operands.
+
+    Args:
+        q: a Q on :class:`MolecularSpecies` through its tasks.
+
+    Returns:
+        django.db.models.Q
+    """
+    return Q(Exists(models.MolecularSpecies.objects.filter(pk=OuterRef('pk')).filter(q)))
+
+
+def merge_logic(qdict, logic):
+    """Combine the restrictions with the logic of the WHERE clause.
+
+    As ``vamdctap.sqlparse.mergeQwithLogic`` (precedence NOT, AND, OR;
+    parentheses), except that a negated operand becomes one EXISTS on the
+    species (:func:`on_species`): "no row satisfies it". The restrictions
+    combined with AND and OR stay joins, applied by Django to the same row:
+    ``E > a AND E < b`` is one state with an energy between a and b.
+
+    Args:
+        qdict: ``{key: Q}`` of the restrictions (keys of ``splitWhere``).
+        logic: the tokens of the WHERE clause (``r<key>``, and, or, not,
+            parentheses).
+
+    Returns:
+        django.db.models.Q
+
+    Raises:
+        ValueError: for a token that is not a restriction, an operator or a
+            parenthesis, or a clause that does not parse.
+    """
+    env = {"r%s" % k: q for k, q in qdict.items()}
+    tokens = [t if t in env else str(t).lower() for t in logic]
+    pos = [0]
+
+    def peek():
+        return tokens[pos[0]] if pos[0] < len(tokens) else None
+
+    def take():
+        pos[0] += 1
+        return tokens[pos[0] - 1]
+
+    def operand():
+        t = take() if peek() is not None else None
+        if t == 'not':
+            return ~on_species(operand())
+        if t == '(':
+            q = disjunction()
+            if take() != ')':
+                raise ValueError("unbalanced parentheses in the query")
+            return q
+        if t in env:
+            return env[t]
+        raise ValueError("Invalid token in query logic: %r" % (t,))
+
+    def conjunction():
+        q = operand()
+        while peek() == 'and':
+            take()
+            q = q & operand()
+        return q
+
+    def disjunction():
+        q = conjunction()
+        while peek() == 'or':
+            take()
+            q = q | conjunction()
+        return q
+
+    q = disjunction()
+    if peek() is not None:
+        raise ValueError("Invalid token in query logic: %r" % (peek(),))
+    return q
+
+
+def harmonic_to_export(state, w, requested, requested_analyses):
+    """The active harmonic analyses of a state, best first, and those exported.
+
+    The analyses are stored on the state (``state.harmonic_analyses``,
+    ``state.harmonic_chosen``) for the rest of the answer. A state without a
+    geometry exports none: the normal modes refer to its atoms.
+
+    Returns:
+        list: the exported analyses (:func:`choose_harmonic`).
+    """
+    if not hasattr(state, 'harmonic_chosen'):
+        analyses = list(models.active(state.vibrationalanalysesharmonic_set.all(), w)
+                        .order_by(F('qual_index').desc(nulls_last=True), '-time_stamp', '-pk'))
+        geom = models.geometry_of(state.task, w)
+        if geom is None or not geom.geometry:
+            analyses = []
+        state.harmonic_analyses = analyses
+        state.harmonic_chosen = choose_harmonic(analyses, _state_ids(state), requested, requested_analyses)
+    return state.harmonic_chosen
+
+
 def _state_ids(state):
     """Ids of the stored states behind an exported state (with its merged optimization)."""
     ids = {state.state_id}
@@ -868,6 +1048,8 @@ def setupResults(sql, limit=1000):
     window = None  # no AsOfDate: the data active now
     requested = set()  # states named with MoleculeStateID
     requested_analyses = set()  # harmonic analyses named with MethodID
+    scope = SCOPE_EXPORTED  # see extract_search_scope()
+    strict = None  # restrictions limited to the exported rows of a species
     if not sql.where:
         molecularspecies = models.MolecularSpecies.objects.all()
     else:
@@ -877,6 +1059,7 @@ def setupResults(sql, limit=1000):
         # AsOfDate selects the data in time, it is not a filter on the
         # molecules (raises ValueError if used in an unsupported way)
         window, asofdate_keys = extract_time_window(logic, rs)
+        scope, scope_keys = extract_search_scope(logic, rs)
         #Convert MoleculeNormalModeHarmonicFrequency
         # from MHz to cm-1:
         for i in rs:
@@ -891,16 +1074,35 @@ def setupResults(sql, limit=1000):
                 rs[i] = harmonic_method_q(op, foo)
         # now rebuild the query as a dictionary of QTypes ...
         qdict = {}
+        on_results = []  # keys of the restrictions on states and normal modes
         for i, r in list(rs.items()):
-            if i in asofdate_keys:
-                q = Q()  # always true: AsOfDate is only combined with AND
+            if i in asofdate_keys or i in scope_keys:
+                q = Q()  # always true: AsOfDate and SearchScope are only combined with AND
             elif r[0] == 'MoleculeChemicalName' and r[1] in ('=', '!=', '<>', 'in'):
                 q = chemical_name_q(r[1], r[2:])
             else:
                 q = restriction2Q(r) & data_scope(r[0], window or models.TimeWindow())
+                if on_task_results(r[0]):
+                    on_results.append(i)
             qdict[i] = q
-        # ... and merge them to a single query object
-        q = mergeQwithLogic(qdict, logic)
+        if scope == SCOPE_EXPORTED and on_results:
+            # the rows exported are only known species by species (after the
+            # choice of repetitions and analyses): strict(states, analyses)
+            # is checked on each species below
+            window_ = window or models.TimeWindow()
+
+            def strict(state_ids, analysis_ids, qdict=qdict, rs=rs, logic=logic, on_results=on_results):
+                d = dict(qdict)
+                for i in on_results:
+                    d[i] = d[i] & exported_scope(rs[i][0], state_ids, analysis_ids)
+                return merge_logic(d, logic)
+        # ... and merge them to a single query object (NOT as EXISTS)
+        q = merge_logic(qdict, logic)
+        if strict is not None and any(str(token).lower() == 'not' for token in logic):
+            # with NOT a species can match on its exported rows and not on all
+            # of them: every species is a candidate, the whole clause is
+            # checked species by species
+            q = Q()
         # We build a queryset of database matches on the Transision model
         # since through this model (in our example) we are be able to
         # reach all other models. Note that a queryset is actually not yet
@@ -978,9 +1180,22 @@ def setupResults(sql, limit=1000):
         selected.append(molecular_specie)
         # one state for each optimization + frequency analysis pair
         molecular_specie.States = merge_optimization_into_frequencies(molecular_specie.States, w)
-        # only the best of each group of repetitions (and the states named)
-        molecular_specie.States = select_repetitions(molecular_specie.States, w, requested)
-        for spectrum in (spectra.attach(molecular_specie.States, w, requested) if with_spectra else ()):
+        # only the best of each group of repetitions (and the states named);
+        # with SearchScope = 'all' every state, and every harmonic analysis
+        own_requested = requested
+        if scope == SCOPE_ALL:
+            own_requested = requested | set(chain.from_iterable(_state_ids(s) for s in molecular_specie.States))
+        molecular_specie.States = select_repetitions(molecular_specie.States, w, own_requested)
+        if strict is not None:
+            # a species is returned only for values that are in its answer
+            state_ids = set(chain.from_iterable(_state_ids(s) for s in molecular_specie.States))
+            analysis_ids = {a.pk for s in molecular_specie.States
+                            for a in harmonic_to_export(s, w, own_requested, requested_analyses)}
+            if not models.MolecularSpecies.objects.filter(pk=molecular_specie.pk).filter(
+                    strict(state_ids, analysis_ids)).exists():
+                selected.pop()
+                continue
+        for spectrum in (spectra.attach(molecular_specie.States, w, own_requested) if with_spectra else ()):
             spectrum.species_id = molecular_specie.pk
             cross_sections.append(spectrum)
             for bib in models.active_bibliographies(models.CrossSectionAnalysesBibliographies, 'crosssectionanalyses',
@@ -1053,12 +1268,11 @@ def setupResults(sql, limit=1000):
                 # the harmonic analyses of the state, best first (quality
                 # index, then the most recent); which ones are exported:
                 # choose_harmonic()
-                analyses = list(models.active(state.vibrationalanalysesharmonic_set.all(), w)
-                                .order_by(F('qual_index').desc(nulls_last=True), '-time_stamp', '-pk'))
+                chosen = harmonic_to_export(state, w, own_requested, requested_analyses)
+                analyses = state.harmonic_analyses
                 if not elementlist:
                     # normal modes refer to the atoms of the geometry
-                    analyses = []
-                chosen = choose_harmonic(analyses, _state_ids(state), requested, requested_analyses)
+                    analyses, chosen = [], []
                 for analysis in chosen:
                     NormalModeSourceRef = []
                     for vref in models.active_bibliographies(models.VibrationalanalysesharmonicBibliographies, 'vibrationalanalysesarmonic', analysis, w):

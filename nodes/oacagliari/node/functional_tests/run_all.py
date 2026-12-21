@@ -8,7 +8,8 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TESTS = ["test_asofdate.py", "test_private_match.py", "test_spectra.py", "test_frame.py"]
+TESTS = ["test_asofdate.py", "test_private_match.py", "test_spectra.py", "test_frame.py",
+         "test_search_scope.py"]
 
 failed = []
 for name in TESTS:
