@@ -1206,11 +1206,11 @@ class MolecularSpecies(models.Model):
         result = list(self.elementspecies_set.all())
         return result
     def electrons_number(self):
-        """Atomic numbers of the atoms plus ``charge`` (not used by the node)."""
+        """Number of electrons: atomic numbers of the atoms minus ``charge`` (not used by the node)."""
         electrons = 0
         for tmp_atom in self.atoms():
             electrons += tmp_atom.electron_number()
-        electrons += self.charge
+        electrons -= self.charge  # a cation (charge +1) has one electron less
         return electrons
     def inchi_without_charge(self):
         """The InChI without its charge layer (``/q``)."""
