@@ -22,6 +22,7 @@ The module name is fixed by NodeSoftware, which imports
 
 # library imports
 
+import re
 import sys
 import datetime
 from itertools import chain
@@ -543,6 +544,108 @@ def requested_state_ids(rs):
     return ids
 
 
+# A state can have more than one harmonic analysis (computed again, another
+# set-up of the same task...). By default only the best one is exported:
+# highest quality index, then the most recent. Its normal modes refer to the
+# Method of the task, as the energy of the state. The others are exported on
+# request, each with a Method of its own, "harmonic<id>":
+# - all the analyses of a state named with MoleculeStateID (as the spectra);
+# - only the analyses named with MethodID = 'harmonic<id>' (or IN (...)).
+HARMONIC_METHOD = re.compile(r'(?:^|-)harmonic(\d+)$', re.I)
+
+
+def harmonic_ids(op, values):
+    """Ids of the harmonic analyses in the values of a MethodID restriction.
+
+    Args:
+        op: the operator; only ``=`` and ``in`` name analyses.
+        values: the values as parsed, quoted; for IN with the parentheses.
+
+    Returns:
+        list: the integer ids, in the order given; values that are not
+        ``harmonic<id>`` (with or without the ``M<NodeID>-`` prefix) are
+        left out.
+    """
+    if op not in ('=', 'in'):
+        return []
+    ids = []
+    for v in values:
+        m = HARMONIC_METHOD.search(str(v).strip('\'"'))
+        if m:
+            ids.append(int(m.group(1)))
+    return ids
+
+
+def harmonic_method_q(op, values):
+    """Rewrite a MethodID restriction on the harmonic analyses.
+
+    ``harmonic<id>`` becomes the id of the analysis (the field in
+    ``dictionaries.RESTRICTABLES``); with no such value the restriction
+    matches nothing (id -1). ``!=`` and ``<>`` keep their meaning.
+
+    Returns:
+        list: the restriction ``['MethodID', op, values...]`` for ``restriction2Q``.
+    """
+    if op in ('!=', '<>'):
+        ids = harmonic_ids('=', values) or [-1]
+        return ['MethodID', op, str(ids[0])]
+    ids = harmonic_ids(op, values) or [-1]
+    if op == 'in':
+        return ['MethodID', 'in', '('] + [str(i) for i in ids] + [')']
+    if op == '=':
+        return ['MethodID', '=', str(ids[0])]
+    return ['MethodID', '=', '-1']
+
+
+def requested_harmonic_ids(rs):
+    """Harmonic analyses named in the query with MethodID = 'harmonic<id>' or IN (...)."""
+    ids = set()
+    for r in rs.values():
+        if isinstance(r, (list, tuple)) and r and r[0] == 'MethodID':
+            values = list(r[2:])
+            if r[1] == 'in' and values and values[0] == '(' and values[-1] == ')':
+                values = values[1:-1]
+            ids.update(harmonic_ids(r[1], values))
+    return ids
+
+
+def choose_harmonic(analyses, own_ids, requested_states, requested_analyses):
+    """The harmonic analyses of a state to export.
+
+    Args:
+        analyses: the active analyses of the state, best first.
+        own_ids: ids of the stored states behind the exported state.
+        requested_states: state ids named with MoleculeStateID.
+        requested_analyses: analysis ids named with MethodID.
+
+    Returns:
+        list: the analyses to export, best first: those named with MethodID
+        if any of this state is; else all of them if the state is named with
+        MoleculeStateID; else the best one.
+    """
+    named = [a for a in analyses if a.pk in requested_analyses]
+    if named:
+        return named
+    if own_ids & requested_states:
+        return list(analyses)
+    return list(analyses[:1])
+
+
+def harmonic_note(analysis, best, others):
+    """Text for the Method of a harmonic analysis: which one it is, and the others."""
+    # not the value of the quality index: it may change in place when no
+    # choice changes, and the answers must not change with it
+    text = "harmonic vibrational analysis %d" % analysis.pk
+    if analysis.comments:
+        text += " (%s)" % analysis.comments.strip()
+    text += ": the recommended one of this state" if analysis is best else \
+        ": not the recommended one of this state, which is harmonic%d" % best.pk
+    if others:
+        text += "; other analyses of this state: %s (available with MethodID = 'harmonicN', or all of " \
+                "them with MoleculeStateID)" % ", ".join("harmonic%d" % a.pk for a in others)
+    return text + "\n"
+
+
 def _state_ids(state):
     """Ids of the stored states behind an exported state (with its merged optimization)."""
     ids = {state.state_id}
@@ -763,11 +866,13 @@ def setupResults(sql, limit=1000):
     # ... we parse the query into its restrictables and logic:
     window = None  # no AsOfDate: the data active now
     requested = set()  # states named with MoleculeStateID
+    requested_analyses = set()  # harmonic analyses named with MethodID
     if not sql.where:
         molecularspecies = models.MolecularSpecies.objects.all()
     else:
         logic, rs, count = splitWhere(sql.where)
         requested = requested_state_ids(rs)
+        requested_analyses = requested_harmonic_ids(rs)
         # AsOfDate selects the data in time, it is not a filter on the
         # molecules (raises ValueError if used in an unsupported way)
         window, asofdate_keys = extract_time_window(logic, rs)
@@ -781,6 +886,8 @@ def setupResults(sql, limit=1000):
                 rs[i] = MoleculeStateEnergy_cm2hartree(op, foo)
             elif r == 'Inchi':
                 rs[i] = Inchi_without_prefix(op, foo)
+            elif r == 'MethodID':
+                rs[i] = harmonic_method_q(op, foo)
         # now rebuild the query as a dictionary of QTypes ...
         qdict = {}
         for i, r in list(rs.items()):
@@ -942,31 +1049,43 @@ def setupResults(sql, limit=1000):
                 else:
                     elementlist = []
                     frame = None
-                # a state can have more than one harmonic analysis: the node
-                # exports the best one, by quality index (then the most recent)
-                vibration_analyses_armonic = list(models.active(state.vibrationalanalysesharmonic_set.all(), w)
-                                                  .order_by(F('qual_index').desc(nulls_last=True),
-                                                            '-time_stamp', '-pk')[:1])
+                # the harmonic analyses of the state, best first (quality
+                # index, then the most recent); which ones are exported:
+                # choose_harmonic()
+                analyses = list(models.active(state.vibrationalanalysesharmonic_set.all(), w)
+                                .order_by(F('qual_index').desc(nulls_last=True), '-time_stamp', '-pk'))
                 if not elementlist:
                     # normal modes refer to the atoms of the geometry
-                    vibration_analyses_armonic = []
-                if len(vibration_analyses_armonic) > 0:
-                    for vref in models.active_bibliographies(models.VibrationalanalysesharmonicBibliographies, 'vibrationalanalysesarmonic', vibration_analyses_armonic[0], w):
+                    analyses = []
+                chosen = choose_harmonic(analyses, _state_ids(state), requested, requested_analyses)
+                for analysis in chosen:
+                    NormalModeSourceRef = []
+                    for vref in models.active_bibliographies(models.VibrationalanalysesharmonicBibliographies, 'vibrationalanalysesarmonic', analysis, w):
                         if vref.bibtex:
                             current_source = vref.bibtextoref()
                             if not current_source.SourceID in [s.SourceID for s in result_sources]:
                                 result_sources.append(current_source)
                             NormalModeSourceRef.append(vref.bib_id)
-                    nmMethod = state.task.pk
-                    if not (nmMethod in [m.id for m in methods]):
-                        new_method = models.Method(nmMethod, method_description(state, w), result_sources)
-
-                        for source in new_method.Sources:
+                    best = analyses[0]
+                    others = [a for a in analyses if a is not analysis]
+                    # the best one refers to the Method of the task (as the
+                    # state energy), the others to a Method of their own
+                    nmMethod = state.task.pk if analysis is best else "harmonic%d" % analysis.pk
+                    method = next((m for m in methods if m.id == nmMethod), None)
+                    if method is None:
+                        description = method_description(state, w)
+                        if analysis is not best:
+                            description = (description[0] + harmonic_note(analysis, best, others), description[1])
+                        method = models.Method(nmMethod, description, result_sources)
+                        for source in method.Sources:
                             if not source.SourceID in [s.SourceID for s in result_sources]:
                                 result_sources.append(source)
-                        methods.append(new_method)
-    
-                    modes = models.active(vibration_analyses_armonic[0].tabulatedvibrations_set.all(), w)
+                        methods.append(method)
+                    if analysis is best and others and not counts_only \
+                            and "harmonic vibrational analysis %d" % best.pk not in method.description:
+                        method.description += harmonic_note(best, best, others)
+
+                    modes = models.active(analysis.tabulatedvibrations_set.all(), w)
                     if counts_only:
                         mode_atoms += modes.count() * len(elementlist)
                         if with_transitions:

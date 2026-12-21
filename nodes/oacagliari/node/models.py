@@ -1879,9 +1879,12 @@ class VibrationalAnalysesHarmonic(models.Model):
 
     Its modes are the :class:`TabulatedVibrations` rows. A state can have
     more than one: the node exports the active one with the highest
-    ``qual_index``, then the most recent (``queryfunc``). The quality index
-    is never changed in place: a new value means expiring the analysis and
-    importing it again, so that AsOfDate keeps giving the old answers.
+    ``qual_index``, then the most recent; all of them when the state is
+    named with MoleculeStateID, and only those named with
+    ``MethodID = 'harmonic<id>'`` (``queryfunc.choose_harmonic``). The
+    quality index is changed in place only when no choice changes with it;
+    otherwise the analysis is expired and imported again, so that AsOfDate
+    keeps giving the old answers.
     """
     vibrationalanalysesharmonic_id = models.AutoField(primary_key=True)
     state = models.ForeignKey(ElectronicStates, on_delete = models.CASCADE)

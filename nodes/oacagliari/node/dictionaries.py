@@ -65,8 +65,8 @@ RETURNABLES = {
 
 #Normal Modes
 'MoleculeNormalModes': 'MolecularSpecies.NormalModes', #'Molecule.',
-'MoleculeNormalModesMethod' : 'NormalMode.NormalModesMethod',
-'MoleculeNormalModesRef' : 'NormalMode.NormalModesSourceRef', #vibration analysis
+'MoleculeNormalModeMethod' : 'NormalMode.NormalModesMethod',  # read by makePrimaryType (was ...ModesMethod, never written)
+'MoleculeNormalModeRef' : 'NormalMode.NormalModesSourceRef',  # SourceRefs of the analysis (was ...ModesRef, never written)
 'MoleculeNormalModeElectronicState': 'NormalMode.electronicstate', #'Molecule.',
 'MoleculeNormalModePointGroupSymmetry': 'NormalMode.pointgroupsymmetry', #'Molecule.',
 'MoleculeNormalModeID' : 'NormalMode.normalmodeidtype',
@@ -167,6 +167,10 @@ RESTRICTABLES = {
 #'MoleculeMolecularWeight':'totalmolweight',
 'MoleculeNormalModeHarmonicFrequency' : 'tasks__electronicstates__vibrationalanalysesharmonic__tabulatedvibrations__frequency',
 'MoleculeNormalModeIntensity' : 'tasks__electronicstates__vibrationalanalysesharmonic__tabulatedvibrations__ir_intensity',
+# MethodID = 'harmonicN' (or IN (...)): the harmonic analysis N, the one with
+# Method id M<NodeID>-harmonicN in the output (queryfunc.harmonic_method_q);
+# only this form is accepted, other Method ids match nothing
+'MethodID' : 'tasks__electronicstates__vibrationalanalysesharmonic__vibrationalanalysesharmonic_id',
 }
 
 

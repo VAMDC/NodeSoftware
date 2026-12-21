@@ -5,8 +5,10 @@ exports the geometries (MoleculeStructure) in the principal-axis frame of
 the molecule and the displacement vectors of the normal modes as Cartesian
 displacements normalised to 1, in the same frame (node/principal_frame.py).
 A state with more than one harmonic analysis exports the one with the
-highest quality index. Run like test_asofdate.py; the last checks add rows
-in a transaction that is always rolled back.
+highest quality index; all of them when the state is named with
+MoleculeStateID, the ones named with MethodID = 'harmonic<id>' alone.
+Run like test_asofdate.py; the last checks add rows in a transaction that
+is always rolled back.
 """
 import datetime
 import sys
@@ -120,6 +122,28 @@ try:
         doc = xsams(query)[1]
         check("lower quality index: the old analysis is exported",
               frequencies_of(doc, va) and not frequencies_of(doc, new))
+        task_method = [m for m in doc.iterfind(".//x:Method", NS) if m.get("methodID").endswith("-%d" % va.state.task_id)]
+        check("the Method of the best analysis names the other one",
+              bool(task_method) and "harmonic%d" % new.pk in task_method[0].findtext("x:Description", namespaces=NS))
+        # all of them with MoleculeStateID
+        doc = xsams("select * where MoleculeStateID = %d" % va.state_id)[1]
+        check("MoleculeStateID: both analyses exported", frequencies_of(doc, va) and frequencies_of(doc, new))
+        refs = {nm.get("methodRef") for nm in doc.iterfind(".//x:NormalMode", NS)
+                if int(nm.get("id").rsplit("-", 1)[1]) in frequencies_of(doc, new)}
+        methods = {m.get("methodID"): m for m in doc.iterfind(".//x:Method", NS)}
+        check("the other analysis has a Method of its own, harmonic<id>",
+              len(refs) == 1 and refs.pop().endswith("-harmonic%d" % new.pk)
+              and any(k.endswith("-harmonic%d" % new.pk) for k in methods))
+        # one of them with MethodID
+        doc = xsams(query + " and MethodID = 'harmonic%d'" % new.pk)[1]
+        check("MethodID = 'harmonic<id>': only that analysis",
+              doc is not None and frequencies_of(doc, new) and not frequencies_of(doc, va))
+        doc = xsams("select * where MethodID IN ('harmonic%d', 'harmonic%d')" % (va.pk, new.pk))[1]
+        check("MethodID IN (...): both", doc is not None and frequencies_of(doc, va) and frequencies_of(doc, new))
+        status, doc, body = xsams("select * where MethodID = 'harmonic%d'" % (new.pk + 10 ** 7))
+        check("MethodID of no analysis: nothing", doc is None, status)
+        status, doc, body = xsams("select * where MethodID = '%d'" % va.state.task_id)
+        check("MethodID not of the form harmonic<id>: nothing", doc is None, status)
         raise Rollback
 except Rollback:
     pass

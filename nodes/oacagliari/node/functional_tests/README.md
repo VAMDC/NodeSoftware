@@ -13,7 +13,7 @@ do it in a transaction that is always rolled back.
 | `test_asofdate.py` | AsOfDate snapshots and periods, rejected uses, expiry of a state, Last-Modified |
 | `test_private_match.py` | a value of a private task does not make a species match a restriction |
 | `test_spectra.py` | photoabsorption spectra, static and mean polarizabilities and tensors against the stored values, in the principal-axis frame |
-| `test_frame.py` | geometries and normal modes in the principal-axis frame, displacement vectors normalised to 1 whatever the code, the best harmonic analysis of a state exported |
+| `test_frame.py` | geometries and normal modes in the principal-axis frame, displacement vectors normalised to 1 whatever the code; the best harmonic analysis of a state by default, all with MoleculeStateID, the ones named with MethodID |
 
 Run them from the root of the NodeSoftware tree, as the user of the node,
 with the settings of the node (default `nodes.oacagliari.settings`):
