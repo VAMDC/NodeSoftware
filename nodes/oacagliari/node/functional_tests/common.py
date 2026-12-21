@@ -11,6 +11,7 @@ contains it, with ``DJANGO_SETTINGS_MODULE`` (default
 ``nodes.oacagliari.settings``).
 """
 import contextlib
+import importlib
 import io
 import os
 import sys
@@ -36,6 +37,9 @@ from vamdctap import views  # noqa: E402
 from vamdctap.views import TAPQUERY, QUERYFUNC  # noqa: E402
 
 M = QUERYFUNC.models
+# the node package, imported under the name the settings give it (node or
+# nodes.oacagliari.node): importing it under another name loads it twice
+principal_frame = importlib.import_module(settings.NODEPKG + ".principal_frame")
 NS = {"x": "http://vamdc.org/xml/xsams/1.0"}
 
 

@@ -796,13 +796,14 @@ def data_scope(restrictable, window):
 
 
 # Size of the XSAMS output, in MB, measured on the documents of the node
-# (December 2026): the normal modes are most of it, one Vector line of about
-# 65 bytes for each atom of each mode
+# (December 2026): the normal modes are most of it, about 73 bytes for each
+# atom of each mode (Vector line with 5 decimals, share of the NormalMode
+# element)
 MB_PER_MOLECULE = 0.002
 MB_PER_STATE = 0.0025
 MB_PER_STRUCTURE = 0.006
 MB_PER_METHOD = 0.0007
-MB_PER_MODE_ATOM = 0.000065
+MB_PER_MODE_ATOM = 0.000073
 
 
 def max_size_mb():

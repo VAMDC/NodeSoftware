@@ -13,10 +13,10 @@ is always rolled back.
 import datetime
 import sys
 
-from common import NS, Checks, M, xsams
+from common import NS, Checks, M, principal_frame, xsams
 from django.db import transaction
-from node import principal_frame
-from node.models import displacement_list
+
+displacement_list = M.displacement_list
 
 check = Checks("frame")
 

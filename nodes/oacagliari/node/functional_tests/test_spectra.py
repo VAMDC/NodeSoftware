@@ -10,8 +10,7 @@ calculation, node/principal_frame.py). Run like test_asofdate.py.
 import re
 import sys
 
-from common import NS, Checks, M, xsams
-from node import principal_frame
+from common import NS, Checks, M, principal_frame, xsams
 
 BOHR = 0.529177210544          # angstrom
 check = Checks("spectra")
