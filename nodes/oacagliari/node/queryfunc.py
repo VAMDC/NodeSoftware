@@ -11,21 +11,26 @@
 # library imports 
 
 import sys
+import datetime
 from itertools import chain
 from django.conf import settings
-from vamdctap.sqlparse import where2q, splitWhere, mergeQwithLogic, restriction2Q
+from django.utils import timezone
+from vamdctap.sqlparse import splitWhere, mergeQwithLogic, restriction2Q
 
 
-import dictionaries
+from . import dictionaries
 
-import models # this imports models.py from the same directory as this file
-from SOAPpy.wstools.WSDLTools import Element
-from django.db.models import Q
+from . import models # this imports models.py from the same directory as this file
+from . import repetitions  # same file as qchitool/tools/repetitions.py
+from . import spectra
+from . import radtrans
+#from SOAPpy.wstools.WSDLTools import Element
+from django.db.models import Q, Exists, OuterRef, Prefetch
 
 
 def LOG(s):
     "Simple logger function"
-    if settings.DEBUG: print >> sys.stderr, s
+    if settings.DEBUG: print(s, file=sys.stderr)
 
 #------------------------------------------------------------
 # Helper functions (called from setupResults)
@@ -40,10 +45,10 @@ def MoleculeNormalModeHarmonicFrequency_MHz2cm(op, foo):
     try:
         foop = float(foo[0].replace("'", "").replace('"', ''))
     except (ValueError, TypeError):
-        print 'failed to convert %s to float' % foo
+        print('failed to convert %s to float' % foo)
         return None
     except (IndexError):
-        print 'no argument to MoleculeNormalModeHarmonicFrequency restrictable'
+        print('no argument to MoleculeNormalModeHarmonicFrequency restrictable')
         return None
     if foop != 0.:
         # MHz -> cm-1
@@ -51,21 +56,468 @@ def MoleculeNormalModeHarmonicFrequency_MHz2cm(op, foo):
     q = ['MoleculeNormalModeHarmonicFrequency', opp, str(foop)]
     return q
 
+# CODATA 2018: 1 hartree = 219474.6313632 cm-1. The database stores the
+# state energies in hartree; the VAMDC dictionary wants 1/cm, for the output
+# and for the MoleculeStateEnergy restrictable.
+HARTREE_TO_CM = 219474.6313632
+
+
+def MoleculeStateEnergy_cm2hartree(op, foo):
+    """Convert the value of a MoleculeStateEnergy restriction from 1/cm to
+    hartree (the database unit)."""
+    try:
+        value = float(foo[0].replace("'", "").replace('"', ''))
+    except (ValueError, TypeError, IndexError):
+        raise ValueError("MoleculeStateEnergy needs a number (1/cm)")
+    return ['MoleculeStateEnergy', op, repr(value / HARTREE_TO_CM)]
+
+
+def Inchi_without_prefix(op, foo):
+    """The database stores the InChI without its "InChI=" prefix: accept it
+    with or without."""
+    values = [v.replace('"InChI=', '"').replace("'InChI=", "'") for v in foo]
+    return ['Inchi', op] + values
+
+
+def energy_in_cm(total_energy):
+    """State energy for the XSAMS output, in 1/cm (13 significant digits:
+    the hartree values have at most 13)."""
+    return '%.13g' % (float(total_energy) * HARTREE_TO_CM)
+
+#------------------------------------------------------------
+# AsOfDate: which data a query returns, in time
+#
+# The VAMDC dictionary defines AsOfDate (YYYY-MM-DD) as "return data
+# excluding any additions or improvements that were made after the given
+# date", to reproduce an earlier query. This node accepts:
+#   AsOfDate = D                          the data active at D
+#   AsOfDate >= D1 AND AsOfDate <= D2     the data active at some instant
+#                                         between D1 and D2 (> and < are
+#                                         treated as >= and <=)
+# A date without time means the end of that day (for = and for the upper
+# bound) or its beginning (lower bound); a time can be given as well
+# (YYYY-MM-DD HH:MM:SS). Times are UTC unless an offset is given (ISO 8601).
+# Any other use (OR, NOT, a single bound, other operators) is rejected, as
+# VSS2 requires for restrictions a node does not support.
+# See models.TimeWindow for the definition of "active".
+#------------------------------------------------------------
+
+ASOFDATE = 'AsOfDate'
+
+
+def parse_asofdate(value, end_of_day):
+    """Convert an AsOfDate value into an aware datetime (UTC by default)."""
+    s = value.strip().strip('\'"').strip()
+    try:
+        if len(s) == 10:  # a date only: YYYY-MM-DD
+            day = datetime.date.fromisoformat(s)
+            moment = datetime.datetime.combine(
+                day, datetime.time.max if end_of_day else datetime.time.min)
+        else:
+            moment = datetime.datetime.fromisoformat(s)
+    except ValueError:
+        raise ValueError("AsOfDate: invalid date '%s' (expected YYYY-MM-DD "
+                         "or YYYY-MM-DD HH:MM:SS)" % s)
+    if timezone.is_naive(moment):
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    return moment
+
+
+def extract_time_window(logic, rs):
+    """Find the AsOfDate restrictions among the parsed restrictions `rs`.
+
+    Return (window, keys): the requested models.TimeWindow, or None if the
+    query has no AsOfDate, and the keys of rs that hold AsOfDate (they must
+    not be turned into filters on the molecules). Raise ValueError for the
+    uses of AsOfDate that this node does not support.
+    """
+    keys = [k for k, r in rs.items() if r and r[0] == ASOFDATE]
+    if not keys:
+        return None, []
+    if any(str(token).lower() in ('or', 'not') for token in logic):
+        raise ValueError("AsOfDate can only be combined with the other "
+                         "restrictions using AND")
+    start = end = None
+    snapshot = False
+    for k in keys:
+        op, values = rs[k][1], rs[k][2:]
+        if len(values) != 1:
+            raise ValueError("AsOfDate needs exactly one date")
+        if op == '=':
+            snapshot = True
+            start = end = parse_asofdate(values[0], end_of_day=True)
+        elif op in ('>', '>='):
+            start = parse_asofdate(values[0], end_of_day=False)
+        elif op in ('<', '<='):
+            end = parse_asofdate(values[0], end_of_day=True)
+        else:
+            raise ValueError("AsOfDate: operator '%s' not supported" % op)
+    if snapshot and len(keys) > 1:
+        raise ValueError("AsOfDate = cannot be combined with another AsOfDate")
+    if start is None or end is None:
+        raise ValueError("an AsOfDate period needs both ends: "
+                         "AsOfDate >= 'D1' AND AsOfDate <= 'D2'")
+    if start > end:
+        raise ValueError("AsOfDate: the period starts after its end")
+    return models.TimeWindow(start, end), keys
+
+
+# Data of a molecule whose insertion/expiry times are reported as changes.
+# Each entry: (model, lookup from that model to MolecularSpecies).
+# Third item: lookup to the task, whose publication decides whether
+# the row may be reported at all (private data never show, not even as dates).
+CHANGE_TRACKED = (
+    ('MolecularSpecies', 'pk__in', None),
+    ('Tasks', 'species__in', 'pk__in'),
+    ('Calculations', 'tasks__species__in', 'tasks__task_id__in'),
+    ('TheoryLevelsTasks', 'task__species__in', 'task_id__in'),
+    ('ElectronicStates', 'task__species__in', 'task_id__in'),
+    ('Geometries', 'task__species__in', 'task_id__in'),
+    ('VibrationalAnalysesHarmonic', 'state__task__species__in', 'state__task_id__in'),
+    ('TabulatedVibrations', 'vibrationalanalysesharmonic__state__task__species__in',
+     'vibrationalanalysesharmonic__state__task_id__in'),
+    ('ElectronicStatesBibliographies', 'electronicstates__task__species__in',
+     'electronicstates__task_id__in'),
+    ('VibrationalanalysesharmonicBibliographies',
+     'vibrationalanalysesarmonic__state__task__species__in',
+     'vibrationalanalysesarmonic__state__task_id__in'),
+    ('CrossSectionAnalyses', 'state__task__species__in', 'state__task_id__in'),
+    ('TabulatedCrossSections', 'crosssectionanalyses__state__task__species__in',
+     'crosssectionanalyses__state__task_id__in'),
+    ('JoinedCrossSectionAnalyses', 'state__task__species__in', 'state__task_id__in'),
+)
+
+
+def change_events(molecules, until):
+    """Sorted list of (instant, 'added' or 'expired') for every insertion or
+    expiry, not later than `until`, of the data of `molecules` (a queryset
+    of MolecularSpecies), including the data that are no longer active."""
+    ids = molecules.values('pk')
+    # tasks public at some time up to `until`
+    public = models.public_task_ids(models.TimeWindow(datetime.datetime(1900, 1, 1, tzinfo=datetime.timezone.utc), until))
+    events = set()
+    for name, lookup, calc_lookup in CHANGE_TRACKED:
+        model = getattr(models, name)
+        fields = {f.name for f in model._meta.concrete_fields}
+        rows = model.objects.filter(**{lookup: ids})
+        if calc_lookup:
+            rows = rows.filter(**{calc_lookup: public})
+        if name == 'JoinedCrossSectionAnalyses':
+            # public only if both calculations are (spectra.py)
+            rows = rows.filter(source__state__task_id__in=public).filter(
+                Q(source_cap__isnull=True) | Q(source_cap__state__task_id__in=public))
+        for field, what in (('time_stamp', 'added'), ('time_exp', 'expired')):
+            if field in fields:
+                instants = rows.filter(**{field + '__lte': until}) \
+                    .values_list(field, flat=True).distinct()
+                events.update((t, what) for t in instants)
+    # publication periods (access model): a task published or withdrawn changes the public data
+    pubs = models.TaskPublications.objects.filter(task__species__in=ids)
+    for field, what in (('public_from', 'added'), ('public_to', 'withdrawn')):
+        events.update((t, what) for t in pubs.filter(**{field + '__lte': until})
+                      .values_list(field, flat=True).distinct())
+    return sorted(events)
+
+
+def describe_changes(window, events, maxlist=200):
+    """Text for the self-reference Source of the XSAMS output."""
+    fmt = lambda t: t.astimezone(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+    if window.is_snapshot():
+        lines = ["Data as of %s (AsOfDate)." % fmt(window.end)]
+        if events:
+            lines.append("Last change of these data up to then: %s." % fmt(events[-1][0]))
+        return "\n    ".join(lines)
+    inside = [e for e in events if window.start <= e[0] <= window.end]
+    lines = ["Data active at some instant between %s and %s (AsOfDate)."
+             % (fmt(window.start), fmt(window.end))]
+    if not inside:
+        lines.append("No data matching this query changed in that period.")
+    else:
+        lines.append("Data matching this query changed in that period at:")
+        lines += ["  %s %s" % (fmt(t), what) for t, what in inside[:maxlist]]
+        if len(inside) > maxlist:
+            lines.append("  ... and %d more" % (len(inside) - maxlist))
+    return "\n    ".join(lines)
+
 #------------------------------------------------------------
 # Main function 
 #------------------------------------------------------------
 
 
         
+#------------------------------------------------------------
+# One state for an optimization followed by its frequency analysis
+#
+# Every code (Gaussian "opt freq" too) runs the geometry optimization and the
+# frequency analysis as two tasks, so the database has two electronic states
+# for what is physically one state: same geometry and energy. The XSAMS output
+# has a single MolecularState for such a pair (decided 2026-11-17): the state
+# of the frequency task (its normal modes refer to it), with the energy of the
+# optimization (the equilibrium energy: for anharmonic frequency jobs the
+# energy stored for the frequency task can come from a displaced geometry),
+# one MoleculeStructure, and a Method describing both steps.
+#------------------------------------------------------------
+
+COORD_TOLERANCE = 1e-6   # Angstrom
+
+
+def cml_coordinates(geometry):
+    """List of (element, x, y, z) of a CML geometry."""
+    import xml.etree.ElementTree as ET
+    atoms = []
+    for a in ET.fromstring(geometry.strip().encode('utf-8')).iter():
+        if a.tag.rsplit('}', 1)[-1] == 'atom':
+            atoms.append((a.get('elementType'), float(a.get('x3')), float(a.get('y3')), float(a.get('z3'))))
+    return atoms
+
+
+def same_geometry(task1, task2, window):
+    g1, g2 = models.geometry_of(task1, window), models.geometry_of(task2, window)
+    if g1 is None or g2 is None or not g1.geometry or not g2.geometry:
+        return False
+    c1, c2 = cml_coordinates(g1.geometry), cml_coordinates(g2.geometry)
+    return len(c1) == len(c2) and all(
+        a[0] == b[0] and all(abs(x - y) <= COORD_TOLERANCE for x, y in zip(a[1:], b[1:]))
+        for a, b in zip(c1, c2))
+
+
+ENERGY_TOLERANCE = 1e-6   # hartree, for pairs in different calculations
+
+
+def basis_of_tasks():
+    """For prefetch_related() on the states: the basis set of every atom of their tasks, in one
+    query. Read when needed, it took three queries per atom of each state, most of the time
+    of an answer."""
+    return Prefetch('task__elementspeciesbasisset_set', models.ElementSpeciesBasisSet.objects
+                    .select_related('basisset', 'elementspecies__element').order_by('pk'))
+
+
+def level_of_theory(task):
+    """What must coincide for two tasks to describe the same state."""
+    tlt = task.theorylevelstasks
+    return (tlt.thlevel_id, tlt.xcclass_id, tuple(sorted(b.name for b in task.usedbasissets())))
+
+
+def merge_optimization_into_frequencies(states, window):
+    """Drop from `states` each optimization state that has a frequency
+    analysis of the same state: first the task that follows it in the same
+    calculation, else (2026-11-17) an unpaired frequency task of another
+    calculation with the same level of theory, multiplicity, geometry and
+    energy (within ENERGY_TOLERANCE), when exactly one optimization matches.
+    The frequency state gets merged_optimization and export_energy."""
+    by_task = {(s.task.calc_id, s.task.number): s for s in states}
+    kind = lambda s: s.task.tasksclass.name
+    merged = []
+
+    def pair(opt, freq):
+        freq.merged_optimization = opt
+        freq.export_energy = opt.total_energy
+        merged.append(opt)
+
+    # 1. same calculation: optimization (task n) -> frequencies (task n+1)
+    for s in states:
+        if kind(s) != 'OPTIMIZE':
+            continue
+        f = by_task.get((s.task.calc_id, s.task.number + 1))
+        if (f is not None and kind(f) == 'FREQUENCIES' and not hasattr(f, 'merged_optimization')
+                and same_geometry(s.task, f.task, window)):
+            pair(s, f)
+
+    # 2. different calculations (e.g. an anharmonic job restarted from the
+    #    checkpoint of a separate optimization)
+    opts = [s for s in states if kind(s) == 'OPTIMIZE' and s not in merged]
+    for f in states:
+        if kind(f) != 'FREQUENCIES' or hasattr(f, 'merged_optimization'):
+            continue
+        candidates = [o for o in opts
+                      if o.task.calc_id != f.task.calc_id
+                      and o.multiplicity == f.multiplicity
+                      and abs(float(o.total_energy) - float(f.total_energy)) <= ENERGY_TOLERANCE
+                      and level_of_theory(o.task) == level_of_theory(f.task)
+                      and same_geometry(o.task, f.task, window)]
+        if len(candidates) == 1:
+            pair(candidates[0], f)
+            opts.remove(candidates[0])
+    return [s for s in states if s not in merged]
+
+
+def method_description(state, window):
+    """Method of a state: its task, or both steps for a merged pair."""
+    description, bibliographies = state.task.returnmethoddescriptionandbib(window)
+    opt = getattr(state, 'merged_optimization', None)
+    if opt is not None and opt.task.calc_id == state.task.calc_id:
+        description = ("steps: geometry optimization (task %d) followed by frequency analysis "
+                       "(task %d) of the same calculation, at the same level of theory; the state "
+                       "energy is the one of the optimized geometry\n" % (opt.task.number, state.task.number)
+                       + description)
+    elif opt is not None:
+        description = ("steps: geometry optimization (calculation %d) and frequency analysis "
+                       "(calculation %d) at the same geometry and level of theory; the state "
+                       "energy is the one of the optimized geometry\n" % (opt.task.calc_id, state.task.calc_id)
+                       + description)
+    return description, bibliographies
+
+#------------------------------------------------------------
+# Repetitions of the same result (decided 2026-11-18)
+#
+# When the same result was computed more than once (e.g. a calculation redone
+# with a newer release of the code), only the best repetition is exported:
+# highest quality index of the calculation, then lowest energy (the rule of
+# repetitions.py, shared with qchitool and its ionisation energies). Its
+# StateEnergy has an Evaluation recommended="true" and a comment listing the
+# other repetitions, which a user can still get by naming them with
+# MoleculeStateID (standard restrictable): a state named in the query is
+# exported even when it is not the best. Different levels of theory or codes
+# are not repetitions: all of them are exported.
+#------------------------------------------------------------
+
+def requested_state_ids(rs):
+    """State ids named in the query with MoleculeStateID = n or IN (...)."""
+    ids = set()
+    for r in rs.values():
+        if not isinstance(r, (list, tuple)) or not r or r[0] != 'MoleculeStateID':
+            continue
+        op, values = r[1], list(r[2:])
+        if op == 'in' and values and values[0] == '(' and values[-1] == ')':
+            values = values[1:-1]
+        if op in ('=', 'in'):
+            for v in values:
+                try:
+                    ids.add(int(str(v).strip('\'"')))
+                except ValueError:
+                    pass
+    return ids
+
+
+def _state_ids(state):
+    ids = {state.state_id}
+    opt = getattr(state, 'merged_optimization', None)
+    if opt is not None:
+        ids.add(opt.state_id)
+    return ids
+
+
+def _describe(state):
+    calc = state.task.calc
+    code = calc.code
+    return "MoleculeStateID %d (calculation %d, quality index %d, %s %s)" % (
+        state.state_id, calc.pk, repetitions.quality(state),
+        (code.name or '') if code else '', (code.version or '') if code else '')
+
+
+def select_repetitions(states, window, requested):
+    """The states to export: the best of each group of repetitions, plus the
+    states named in the query; sets energy_comment and the evaluation."""
+    coords, levels = {}, {}
+    for s in states:
+        g = models.geometry_of(s.task, window)
+        coords[s.pk] = repetitions.cml_coordinates(g.geometry) if g is not None else None
+        levels[s.pk] = repetitions.level_key(s.task)
+    groups = repetitions.group_repetitions(
+        states, lambda s: repetitions.repetition_key(s, coords[s.pk], levels[s.pk]))
+    chosen = set()
+    for group in groups.values():
+        best = group[0]
+        chosen.add(best.pk)
+        # spectra.attach() looks for the recommended spectrum in all of them
+        ids = set().union(*(_state_ids(s) for s in group))
+        for s in group:
+            s.repetition_ids = ids
+        best.energy_eval = 'quality index %d; best of %d repetition(s) of this result' % (
+            repetitions.quality(best), len(group))
+        best.energy_eval_recommended = True
+        others = group[1:]
+        if others:
+            e0 = repetitions.energy(best)
+            best.energy_comment = (
+                "Best of %d repetitions of this result (same species, multiplicity, level of theory, "
+                "code and kind of geometry), chosen by quality index, then lowest energy: %s. "
+                "Not exported, available with MoleculeStateID: %s." % (
+                    len(group), _describe(best), "; ".join(
+                        "%s, energy %+.3f 1/cm relative to the best" % (
+                            _describe(o), (repetitions.energy(o) - e0) * HARTREE_TO_CM)
+                        for o in others)))
+        for o in others:
+            if _state_ids(o) & requested:
+                chosen.add(o.pk)
+                o.energy_eval = 'quality index %d; not the best repetition' % repetitions.quality(o)
+                o.energy_eval_recommended = None
+                o.energy_comment = ("Repetition requested with MoleculeStateID; the best repetition "
+                                    "of this result is %s." % _describe(best))
+    return [s for s in states if s.pk in chosen]
+
+
 def builRef(id_ref):
     b = models.Bibliography.objects.get(pk = id_ref)
     return b.bibtextoref()
 
 
+
+def name_q(name):
+    """Species with `name` among their names (stored as "Main; other; ...; "),
+    case-insensitive: the whole field, the first, a middle or the last name."""
+    name = name.strip()
+    return (Q(name__iexact=name) | Q(name__iexact=name + ';') | Q(name__istartswith=name + '; ')
+            | Q(name__icontains='; ' + name + ';') | Q(name__iendswith='; ' + name))
+
+
+def chemical_name_q(op, values):
+    """MoleculeChemicalName =, != or IN: compared with each of the names of a
+    species, not with the stored field (LIKE stays on the field)."""
+    if op == 'in':
+        values = [v for v in values if v not in ('(', ')', ',')]
+        q = Q(pk__in=[])
+        for v in values:
+            q |= name_q(v.strip('\'"'))
+        return q
+    value = values[0].strip('\'"') if values else ''
+    return ~name_q(value) if op in ('!=', '<>') else name_q(value)
+
+
+def data_scope(restrictable, window):
+    """For a restrictable on the data of the tasks (state energy, frequencies...), the condition
+    that the matching row belongs to a public task active in the window, in the same Q so that
+    Django applies it to the same joined row: a private or expired value must not make a species
+    match (access model, DEPENDENCY-INVENTORY.md gap 14)."""
+    path = dictionaries.RESTRICTABLES.get(restrictable, "")
+    if not path.startswith("tasks__"):
+        return Q()
+    q = models.public_filter(window, prefix="tasks__") & models.active_filter(models.Tasks, window, prefix="tasks__")
+    if path.startswith("tasks__electronicstates__"):
+        q &= models.active_filter(models.ElectronicStates, window, prefix="tasks__electronicstates__")
+    if "__vibrationalanalysesharmonic__" in path:
+        q &= models.active_filter(models.VibrationalAnalysesHarmonic, window,
+                                  prefix="tasks__electronicstates__vibrationalanalysesharmonic__")
+    if "__tabulatedvibrations__" in path:
+        q &= models.active_filter(models.TabulatedVibrations, window,
+                                  prefix="tasks__electronicstates__vibrationalanalysesharmonic__tabulatedvibrations__")
+    return q
+
+
+# Size of the XSAMS output, in MB, measured on the documents of the node
+# (December 2026): the normal modes are most of it, one Vector line of about
+# 65 bytes for each atom of each mode
+MB_PER_MOLECULE = 0.002
+MB_PER_STATE = 0.0025
+MB_PER_STRUCTURE = 0.006
+MB_PER_METHOD = 0.0007
+MB_PER_MODE_ATOM = 0.000065
+
+
+def max_size_mb():
+    """Largest answer, in MB (estimated): beyond it the molecules that do not
+    fit are left out and VAMDC-TRUNCATED gives the percentage returned."""
+    return float(getattr(settings, 'NODE_MAX_SIZE_MB', 30.0))
+
+
 def setupResults(sql, limit=1000):
     """
     This function is always called by the software.
+
+    For a HEAD request (sql.HTTPmethod) only the headers are needed: the
+    normal modes are counted, not read.
     """
+    counts_only = getattr(sql, 'HTTPmethod', None) == 'HEAD'
     # log the incoming query
     LOG(sql)
     result_sources = [] #Sources related to results
@@ -74,96 +526,242 @@ def setupResults(sql, limit=1000):
     # convert the incoming sql to a correct django query syntax object 
     # based on the RESTRICTABLES dictionary in dictionaries.py
     # (where2q is a helper function to do this for us).
-    q = where2q(sql.where, dictionaries.RESTRICTABLES)
-    try: 
-        q = eval(q) # test queryset syntax validity
-    except Exception,e:
-        return {}
+    # (The query used to be rebuilt as a Python string with where2q() and
+    # passed to eval() "to test its syntax": a value containing quotes ran
+    # arbitrary code on the server. The query is built below with
+    # restriction2Q(), which makes Q objects directly, without eval.)
     # ... we parse the query into its restrictables and logic:
+    window = None  # no AsOfDate: the data active now
+    requested = set()  # states named with MoleculeStateID
     if not sql.where:
-        return {}
-    logic, rs, count = splitWhere(sql.where)
-    #Convert MoleculeNormalModeHarmonicFrequency
-    # from MHz to cm-1:
-    for i in rs:
-        r, op, foo = rs[i][0], rs[i][1], rs[i][2:]
-        if r == 'MoleculeNormalModeHarmonicFrequency':
-            rs[i] = MoleculeNormalModeHarmonicFrequency_MHz2cm(op, foo)
-    # now rebuild the query as a dictionary of QTypes ...
-    qdict = {}
-    for i, r in rs.items():
-        q = restriction2Q(r)
-        qdict[i] = q
-    # ... and merge them to a single query object
-    q = mergeQwithLogic(qdict, logic)
-    # We build a queryset of database matches on the Transision model
-    # since through this model (in our example) we are be able to
-    # reach all other models. Note that a queryset is actually not yet
-    # hitting the database, making it very efficient.
-    molecularspecies = models.MolecularSpecies.objects.filter(q).distinct()
+        molecularspecies = models.MolecularSpecies.objects.all()
+    else:
+        logic, rs, count = splitWhere(sql.where)
+        requested = requested_state_ids(rs)
+        # AsOfDate selects the data in time, it is not a filter on the
+        # molecules (raises ValueError if used in an unsupported way)
+        window, asofdate_keys = extract_time_window(logic, rs)
+        #Convert MoleculeNormalModeHarmonicFrequency
+        # from MHz to cm-1:
+        for i in rs:
+            r, op, foo = rs[i][0], rs[i][1], rs[i][2:]
+            if r == 'MoleculeNormalModeHarmonicFrequency':
+                rs[i] = MoleculeNormalModeHarmonicFrequency_MHz2cm(op, foo)
+            elif r == 'MoleculeStateEnergy':
+                rs[i] = MoleculeStateEnergy_cm2hartree(op, foo)
+            elif r == 'Inchi':
+                rs[i] = Inchi_without_prefix(op, foo)
+        # now rebuild the query as a dictionary of QTypes ...
+        qdict = {}
+        for i, r in list(rs.items()):
+            if i in asofdate_keys:
+                q = Q()  # always true: AsOfDate is only combined with AND
+            elif r[0] == 'MoleculeChemicalName' and r[1] in ('=', '!=', '<>', 'in'):
+                q = chemical_name_q(r[1], r[2:])
+            else:
+                q = restriction2Q(r) & data_scope(r[0], window or models.TimeWindow())
+            qdict[i] = q
+        # ... and merge them to a single query object
+        q = mergeQwithLogic(qdict, logic)
+        # We build a queryset of database matches on the Transision model
+        # since through this model (in our example) we are be able to
+        # reach all other models. Note that a queryset is actually not yet
+        # hitting the database, making it very efficient.
+        molecularspecies = models.MolecularSpecies.objects.filter(q).distinct()
 
-    # count the number of matches, make a simple trunkation if there are
+    # data active in the requested period (default: now); the changes of
+    # the matching molecules' data give the Last-Modified header and, with
+    # AsOfDate, the history reported in the self-reference Source
+    w = window or models.TimeWindow()
+    events = change_events(molecularspecies, w.end)
+    if window:
+        sql.selfsource_comments = describe_changes(window, events)
+    # only the molecules with at least one electronic state active in the
+    # window (checked in the database, so that counts and truncation are right)
+    active_states = (models.ElectronicStates.objects.filter(task__species=OuterRef('pk'))
+                     .filter(models.active_filter(models.ElectronicStates, w))
+                     .filter(models.active_filter(models.Tasks, w, prefix='task__'))
+                     .filter(models.public_filter(w, prefix='task__')))
+    molecularspecies = models.active(molecularspecies, w).filter(Exists(active_states))
+
+    # count the number of matches, make a simple truncation if there are
     # too many (record the coverage in the returned header) 
-    nmolecularspecies=molecularspecies.count()
-    if limit < nmolecularspecies :
-        nmolecularspecies = molecularspecies[:limit]
-        percentage='%.1f' % (float(limit) / nmolecularspecies * 100)
+    nmolecularspecies = molecularspecies.count()
+
+    if limit < nmolecularspecies:
+        percentage = '%.1f' % (float(limit) / nmolecularspecies * 100)
+        molecularspecies = molecularspecies[:limit]
     else: 
         percentage=None
     
-    nspecies = molecularspecies.count()
+    # SELECT: no list means everything. A cross section or a transition refers
+    # to its state, which must be in the document too. Asking for radiative
+    # transitions gives the IR fundamentals (radtrans.py) and, as before
+    # them (node version 8), the cross sections.
+    requestables = getattr(sql, 'requestables', None)
+    if requestables and 'radiativetransitions' in requestables:
+        requestables.add('radiativecrosssections')
+    if requestables and 'radiativecrosssections' in requestables:
+        requestables.update(('molecules', 'moleculestates'))
+    with_spectra = not requestables or 'moleculestates' in requestables
+    with_transitions = not requestables or 'radiativetransitions' in requestables
+    cross_sections = []
+    transitions = []
+    ntransitions = 0
+
     nstates = 0
-    
+    selected = []  # molecules with at least one active electronic state
+    size_mb = 0.01  # header, self-reference Source, closing elements
+    max_mb = max_size_mb()
+
     for molecular_specie in molecularspecies:
-        molecular_specie.States = molecular_specie.electronicstates_set.all()
-        min_energy = 0
-        min_energy = min
+        if selected and size_mb >= max_mb:
+            # the answer is already as large as allowed: the remaining
+            # molecules are left out (VAMDC-TRUNCATED below)
+            truncated_at = len(selected)
+            break
+        nmethods = len(methods)
+        nspectra = len(cross_sections)
+        mode_atoms = 0
+        nfundamentals = 0
+        molecular_specie.States = list(models.ElectronicStates.objects.filter(task__species=molecular_specie)
+                                       .filter(models.active_filter(models.ElectronicStates, w))
+                                       .filter(models.active_filter(models.Tasks, w, prefix='task__'))
+                                       .filter(models.public_filter(w, prefix='task__'))
+                                       .select_related('task__calc__code', 'task__tasksclass',
+                                                       'task__theorylevelstasks')
+                                       # the calculation is needed for its code and quality
+                                       # index, never for its files (megabytes each)
+                                       .defer(*['task__calc__' + f for f in repetitions.BIG_CALC_FIELDS])
+                                       .prefetch_related(basis_of_tasks())
+                                       .distinct())
+        if not molecular_specie.States:
+            continue  # no active data in the requested period: not returned
+        selected.append(molecular_specie)
+        # one state for each optimization + frequency analysis pair
+        molecular_specie.States = merge_optimization_into_frequencies(molecular_specie.States, w)
+        # only the best of each group of repetitions (and the states named)
+        molecular_specie.States = select_repetitions(molecular_specie.States, w, requested)
+        for spectrum in (spectra.attach(molecular_specie.States, w, requested) if with_spectra else ()):
+            spectrum.species_id = molecular_specie.pk
+            cross_sections.append(spectrum)
+            for bib in models.active_bibliographies(models.CrossSectionAnalysesBibliographies, 'crosssectionanalyses',
+                                                    spectrum.raw_analysis(), w):
+                if bib.bibtex:
+                    if bib.bib_id not in [s.SourceID for s in result_sources]:
+                        result_sources.append(bib.bibtextoref())
+                    spectrum.refs.append(bib.bib_id)
+            source_state = (models.ElectronicStates.objects.select_related('task__calc__code')
+                            .defer(*['task__calc__' + f for f in repetitions.BIG_CALC_FIELDS])
+                            .prefetch_related(basis_of_tasks()).get(pk=spectrum.own_state_id))
+            description, bibliographies = source_state.task.returnmethoddescriptionandbib(w)
+            new_method = models.Method(spectrum.method, (spectrum.settings() + description, bibliographies), result_sources)
+            for source in new_method.Sources:
+                if source.SourceID not in [s.SourceID for s in result_sources]:
+                    result_sources.append(source)
+            methods.append(new_method)
+        #molecular_specie.States = list(states_queryset)
+        #molecular_specie.States = list(molecular_specie.electronicstates_set.all())
         normalmodelist = []
         NormalModeSourceRef = []
-        MoleculeStructureSourceRef = []
+        structures = []  # one MoleculeStructure (CML geometry) per state
+        if len(molecular_specie.States) > 0:
+            #create a MolecularState for dissociation limit
+            ZeroPointMolecularState = models.ZeroPointMolecularStateClass(molecular_specie.pk)
+            ZeroPointMolecularState.StateEnergySourceRef = []
+            ZeroPointMolecularState.energymethod = ""
+            molecular_specie.States.append(ZeroPointMolecularState)
+        
         for state in molecular_specie.States:
+            # set by select_repetitions() (not on the zero-point state)
+            for attribute in ('energy_comment', 'energy_eval', 'energy_eval_recommended'):
+                if not hasattr(state, attribute):
+                    setattr(state, attribute, None)
             #search minimum total energy
+            #each ElectronicState's energy refers to dissociation limit
+            state.StateEnergyOrigin = ZeroPointMolecularState.state_id
+            state.energy_cm = energy_in_cm(getattr(state, 'export_energy', state.total_energy))
             state.StateEnergySourceRef = []
-            state.energymethod = state.task.pk
-            if not (state.energymethod in [m.id for m in methods]):
-                new_method = models.Method(state.energymethod, state.task.returnmethoddescriptionandbib(), result_sources)
-                result_sources += new_method.Sources
-                methods.append(new_method)
-
-            for ref in state.bibliographies.all():
-                if ref.bibtex:
-                    if not (ref in result_sources):
-                        result_sources.append(ref)
-                    state.StateEnergySourceRef.append(ref.bib_id)
-            if min([min_energy, state.total_energy]) == state.total_energy:
-                #we need to list all molecule structure
-                MoleculeStructureMethod = state.energymethod
-                MoleculeStructureSourceRef = state.StateEnergySourceRef                
-                MoleculeStructure = state.geom.returncmlstructure(MoleculeStructureSourceRef)
-            vibration_analyses_armonic = state.vibrationalanalysesarmonic_set.all()
-            elementlist = state.geom.returnelementslist()
-            
-            if len(vibration_analyses_armonic) > 0:
-                for vref in vibration_analyses_armonic[0].bibliographies.all():
-                    if vref.bibtex:
-                        if not (vref in result_sources):
-                            result_sources.append(vref)
-                        NormalModeSourceRef.append(vref.bib_id)
-                nmMethod = vibration_analyses_armonic[0].task.pk
-                if not (nmMethod in [m.id for m in methods]):
-                    new_method = models.Method(nmMethod, vibration_analyses_armonic[0].task.returnmethoddescriptionandbib(), result_sources)
-                    result_sources += new_method.Sources
+            if hasattr(state, "stateauxillary"):
+                vibration_analyses_armonic = []
+            else:
+                state.stateauxillary = 0
+                state.energymethod = state.task.pk
+                if not (state.energymethod in [m.id for m in methods]):
+                    new_method = models.Method(state.energymethod, method_description(state, w), result_sources)
+                    for source in new_method.Sources:
+                        if not source.SourceID in [s.SourceID for s in result_sources]:
+                            result_sources.append(source)
                     methods.append(new_method)
+                for ref in models.active_bibliographies(models.ElectronicStatesBibliographies, 'electronicstates', state, w):
+                    if ref.bibtex:
+                        current_source = ref.bibtextoref()
 
-                for tab in vibration_analyses_armonic[0].tabulatedvibrations_set.all():
-                    normalmode = models.NormalMode(tab.pk, tab.frequency, tab.ir_intensity, tab.sym_type, tab.eigenvectors, state.state_id, elementlist, nmMethod, NormalModeSourceRef)
-                    normalmodelist.append(normalmode)
+                        if not current_source.SourceID in [s.SourceID for s in result_sources]:
+                            result_sources.append(current_source)
+                        state.StateEnergySourceRef.append(ref.bib_id)
+                # the geometry of the state (one per task); the old code
+                # only took it inside a never-updated "minimum energy" test
+                # and failed with .get() when a task had none active
+                state.geom = models.geometry_of(state.task, w)
+                if state.geom is not None and state.geom.geometry:
+                    structures.append(models.MoleculeStructure(
+                        state.state_id, state.energymethod, state.StateEnergySourceRef, state.geom.geometry))
+                    elementlist = state.geom.returnelementslist()
+                else:
+                    elementlist = []
+                vibration_analyses_armonic = models.active(state.vibrationalanalysesharmonic_set.all(), w)
+                if not elementlist:
+                    # normal modes refer to the atoms of the geometry
+                    vibration_analyses_armonic = []
+                if len(vibration_analyses_armonic) > 0:
+                    for vref in models.active_bibliographies(models.VibrationalanalysesharmonicBibliographies, 'vibrationalanalysesarmonic', vibration_analyses_armonic[0], w):
+                        if vref.bibtex:
+                            current_source = vref.bibtextoref()
+                            if not current_source.SourceID in [s.SourceID for s in result_sources]:
+                                result_sources.append(current_source)
+                            NormalModeSourceRef.append(vref.bib_id)
+                    nmMethod = state.task.pk
+                    if not (nmMethod in [m.id for m in methods]):
+                        new_method = models.Method(nmMethod, method_description(state, w), result_sources)
 
-        molecular_specie.molecularchemicalspecies = models.MolecularChemicalSpecies(MoleculeStructure, MoleculeStructureMethod, MoleculeStructureSourceRef, None, nmMethod, NormalModeSourceRef)
+                        for source in new_method.Sources:
+                            if not source.SourceID in [s.SourceID for s in result_sources]:
+                                result_sources.append(source)
+                        methods.append(new_method)
+    
+                    modes = models.active(vibration_analyses_armonic[0].tabulatedvibrations_set.all(), w)
+                    if counts_only:
+                        mode_atoms += modes.count() * len(elementlist)
+                        if with_transitions:
+                            nfundamentals += radtrans.count_fundamentals(modes)
+                        continue
+                    if with_transitions:
+                        new = radtrans.fundamentals(modes, state.state_id, molecular_specie.pk, nmMethod,
+                                                    NormalModeSourceRef, dictionaries.RETURNABLES['NodeID'])
+                        transitions.extend(new)
+                        nfundamentals += len(new)
+                    for tab in modes:
+                        normalmode = models.NormalMode(tab.pk, tab.frequency, tab.ir_intensity, tab.sym_type, tab.eigenvectors, state.state_id, elementlist, nmMethod, NormalModeSourceRef)
+                        normalmodelist.append(normalmode)
+                        if normalmode.displacementvectors:
+                            mode_atoms += len(elementlist)
+                
+
+        molecular_specie.MoleculeStructures = structures
         if normalmodelist:
             molecular_specie.NormalModes = normalmodelist
-        nstates += molecular_specie.States.count()
+        nstates += len(molecular_specie.States)
         molecular_specie.comments = str(molecular_specie.comments) 
+        ntransitions += nfundamentals
+        size_mb += (MB_PER_MOLECULE + MB_PER_STATE * len(molecular_specie.States)
+                    + MB_PER_STRUCTURE * len(structures) + MB_PER_METHOD * (len(methods) - nmethods)
+                    + MB_PER_MODE_ATOM * mode_atoms
+                    + radtrans.MB_PER_TRANSITION * nfundamentals
+                    + sum(spectra.MB_PER_SPECTRUM + (spectra.MB_PER_TENSOR if s.tensor else 0)
+                          for s in cross_sections[nspectra:]))
+    else:
+        truncated_at = None
 
     # Through the transition-matches, use our helper functions to extract 
     # all the relevant database data for our query. 
@@ -171,24 +769,41 @@ def setupResults(sql, limit=1000):
     # Create the header with some useful info. The key names here are
     # standardized and shouldn't be changed.
     nsources = len(result_sources)
+    molecularspecies = selected
     nmolecules = len(molecularspecies)
-    
+    nspecies = nmolecules
 
+    if not molecularspecies:
+        # nothing to return: 204, without counts or a Last-Modified date
+        return {}
     if molecularspecies:
-        size_estimate='%.2f'%(nmolecules*0.0014 + 0.01)
+        size_estimate = '%.2f' % size_mb
     else: size_estimate='0.00'
+    if truncated_at is not None:
+        # percentage of the matching molecules that are returned
+        percentage = '%.1f' % (100.0 * truncated_at / nmolecularspecies)
 
     headerinfo={\
             'TRUNCATED':percentage,
+            # the self-reference Source describing the query is always there
+            'COUNT-SOURCES':nsources + 1,
             'COUNT-STATES':nstates,
             'COUNT-MOLECULES': nmolecules,
             'COUNT-SPECIES':nspecies,
+            'COUNT-RADIATIVE':(len(cross_sections) if (
+                not requestables or 'radiativecrosssections' in requestables) else 0)
+                + (ntransitions if with_transitions else 0),
             'APPROX-SIZE':size_estimate,
             }
+    if events:
+        # standard HTTP header: last change of the data matching the query
+        headerinfo['LAST-MODIFIED'] = events[-1][0]
             
     # Return the data. The keynames are standardized. 
     return {"Molecules" : molecularspecies,
             "Methods" : methods,
+            "RadCross" : cross_sections,
+            "RadTrans" : transitions,
             'Sources':result_sources,
             'HeaderInfo':headerinfo,
            }

@@ -1,0 +1,9 @@
+# VAMDC node: packages imported by nodes/oacagliari and vamdctap
+# (the same core as NodeSoftware upstream pyproject.toml)
+django>=5.2,<5.3      # what NodeSoftware upstream declares; 5.2 LTS until April 2028
+mysqlclient           # database backend
+mod-wsgi              # Apache
+pybtex                # bibliographies (vamdctap.bibtextools)
+pyparsing             # VSS2 query parser (vamdctap.sqlparse)
+requests              # CaseInsensitiveDict, query store
+six                   # vamdctap

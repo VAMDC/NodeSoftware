@@ -93,6 +93,10 @@ def getBaseURL(request):
     return url
 
 def getFormatLastModified(lastmodified):
+    # an aware datetime (e.g. from the database with USE_TZ) already knows
+    # its time zone: mktime() would read its fields as local time
+    if isinstance(lastmodified, datetime.datetime) and lastmodified.tzinfo is not None:
+        return http_date(lastmodified.timestamp())
     return http_date(time.mktime(lastmodified.timetuple()))
 
 
@@ -181,6 +185,7 @@ class TAPQUERY(object):
                 self.requestables.add('molecules')
                 self.requestables.add('moleculestates')
             if 'processes' in self.requestables:
+                self.requestables.add('radiativecrosssections')
                 self.requestables.add('radiativetransitions')
                 self.requestables.add('nonradiativetransitions')
                 self.requestables.add('collisions')
@@ -212,7 +217,9 @@ def addHeaders(headers,request,response):
 
     headlist_asString=''
     for h in HEADS:
-        if h in headers:
+        # a None value means "not applicable" (e.g. TRUNCATED when the result
+        # is complete): no header, rather than the string "None"
+        if h in headers and headers[h] is not None:
             response['VAMDC-'+h] = '%s'%headers[h]
             headlist_asString += 'VAMDC-'+h+', '
 
@@ -312,6 +319,10 @@ def sync(request):
     if tap.format != 'xsams' and hasattr(QUERYFUNC,'returnResults'):
         log.debug("using custom QUERYFUNC.returnResults(tap)")
         return QUERYFUNC.returnResults(tap)
+    # a node without returnResults() only writes XSAMS: another FORMAT is an
+    # error, rather than an XSAMS document under another name
+    if tap.format != 'xsams':
+        return tapServerError(status=400, errmsg='FORMAT=%s is not supported by this node, only XSAMS.' % tap.format)
 
     # otherwise, setup the results and build the XSAMS response here
     try: querysets = QUERYFUNC.setupResults(tap)
@@ -325,6 +336,21 @@ def sync(request):
         return allowCORS(HttpResponse('', status=204))
 
     log.debug('Requestables: %s'%tap.requestables)
+
+    # HEAD: the headers only (counts, size, truncation), without building the
+    # document. Apache must pass HEAD as it is (WSGIMapHEADToGET Off), or the
+    # view sees a GET and the whole document is generated and thrown away.
+    if request.method == 'HEAD':
+        response = HttpResponse('', content_type='application/x-xsams+xml')
+        headers = querysets.get('HeaderInfo') or {}
+        headers["REQUEST-TOKEN"] = request.token
+        response = addHeaders(headers, request, response)
+        try:
+            if float(response['VAMDC-APPROX-SIZE']) == 0.0:
+                response.status_code = 204
+        except (KeyError, ValueError):
+            pass
+        return response
 
     if hasattr(QUERYFUNC,'customXsams'):
         log.debug("using QUERYFUNC.customXsams as generator")
@@ -341,7 +367,12 @@ def sync(request):
             return
 
     log.debug('Generator set up, handing it to HttpResponse.')
-    response=StreamingHttpResponse(safe_generator(),content_type='text/xml')
+    # VAMDC-TAP: XSAMS documents are served as application/x-xsams+xml
+    if str(tap.format).lower() == 'xsams':
+        content_type = 'application/x-xsams+xml'
+    else:
+        content_type = 'text/xml'
+    response=StreamingHttpResponse(safe_generator(),content_type=content_type)
     response['Content-Disposition'] = 'attachment; filename=%s-%s.%s'%(NODEID,
         datetime.datetime.now().isoformat(), tap.format)
 

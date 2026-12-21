@@ -1,0 +1,290 @@
+# -*- coding: utf-8 -*-
+"""Photoabsorption spectra in the XSAMS output (December 2026).
+
+A spectrum gives an AbsorptionCrossSection (Processes/Radiative) and, in the
+Parameters of its state, the polarizability averaged over the orientations:
+the static value and the complex dynamic one (MatrixData, a row per energy).
+
+Which spectra. A state can have several: "joined" ones (without absorbing
+boundaries at low energy, with a CAP above the ionisation energy) and the
+"raw" ones of each set of propagations. Same rule as for the repetitions of a
+state (queryfunc.select_repetitions): a query gets only the recommended
+spectrum, with a comment listing the others; a query naming a state with
+MoleculeStateID gets all the spectra of that state, with the full tensors.
+
+The recommended spectrum is looked for among all the repetitions of the state,
+because the two sets of propagations of a joined spectrum are two
+calculations, so two states, and the repetition exported is not always the one
+the joined spectrum is attached to. Order: joined before raw; among the
+joined ones, quality index, then the most recent (as on the pages of
+qchitool); among the raw ones, without CAP first, then the same.
+
+Only public data: a joined spectrum is returned only if both its calculations
+are public, and spectra that are not public are not mentioned in the comments
+either.
+"""
+import json
+
+from . import models
+
+MB_PER_A2 = 100.0
+BOHR_A = 0.529177210544            # as qchitool/tools/photoabsorption.py
+AU_PER_A3 = 1.0 / BOHR_A ** 3
+TD_RUNS_TAG = "TD runs: "          # qchitool/parser/octopus/tdruns.py
+# checked on the stored data: sigma = (4 pi omega / c) Im(alpha)
+SIGN = " The imaginary part is positive for absorption: cross section = (4 pi omega / c) Im(alpha)."
+# size in the output (MB) of a cross section with its mean (and static)
+# polarizability: 0.09-0.17 MB measured in December 2026
+MB_PER_SPECTRUM = 0.15
+MB_PER_TENSOR = 0.6                # the complex tensors of a spectrum (measured 0.6 MB)
+
+
+def number(value, factor=1.0):
+    """Text of a number for an XSAMS list (8 significant digits)."""
+    return "%.8g" % (value * factor)
+
+
+class Spectrum(object):
+    """One spectrum: the RadCros object of the generator. The tables are read
+    from the database only when they are written (not for a HEAD request)."""
+
+    def __init__(self, analysis, window):
+        self.analysis = analysis
+        self.window = window
+        self.joined = isinstance(analysis, models.JoinedCrossSectionAnalyses)
+        self.key = "%s%d" % ("joined" if self.joined else "raw", analysis.pk)
+        self.id = self.key
+        self.method = "spectrum-" + self.key
+        self.own_state_id = analysis.state_id
+        self.state_id = analysis.state_id      # the exported state it is given for
+        self.species_id = None
+        self.refs = []
+        self.comment = ""
+        self._rows = None
+        td = {}
+        for line in ("" if self.joined else analysis.spectrum_settings or "").splitlines():
+            if line.startswith(TD_RUNS_TAG):
+                try:
+                    td = json.loads(line[len(TD_RUNS_TAG):])
+                except ValueError:
+                    pass
+        self.cap = bool(td.get("cap"))
+        if self.joined:
+            self.kind = "joined spectrum"
+        elif td:
+            self.kind = "single run set %s absorbing boundaries" % ("with" if self.cap else "without")
+        else:
+            self.kind = "single run set"
+        self.description = ("Photoabsorption cross section averaged over the orientations, "
+                            "from real-time TDDFT (%s)" % self.kind)
+
+    def rank(self):
+        """Sort key: the recommended spectrum first."""
+        a = self.analysis
+        return (not self.joined, self.cap, -(a.qual_index or 0),
+                -(a.time_stamp.timestamp() if a.time_stamp else 0), -a.pk)
+
+    def label(self):
+        return "%s %s (MoleculeStateID %d)" % (self.kind, self.key, self.own_state_id)
+
+    def raw_analysis(self):
+        """The raw analysis whose references are those of the spectrum."""
+        return self.analysis.source if self.joined else self.analysis
+
+    def settings(self):
+        """Text for the Method: how the spectrum was made."""
+        a = self.analysis
+        if not self.joined:
+            return "photoabsorption spectrum: %s\n%s\n" % (self.kind, a.spectrum_settings)
+        text = "photoabsorption spectrum: joined from two run sets. %s\n" % a.method
+        for name, value, unit in (("ionisation energy used", a.ip, "eV"), ("join from", a.join_from, "eV"),
+                                  ("join to", a.join_to, "eV"), ("smoothing of the CAP part, FWHM", a.cap_fwhm, "eV")):
+            if value is not None:
+                text += "%s: %.6g %s\n" % (name, value, unit)
+        text += "run set without CAP: %s\n" % a.source.spectrum_settings
+        if a.source_cap is not None:
+            text += "run set with CAP: %s\n" % a.source_cap.spectrum_settings
+        return text
+
+    def _query(self):
+        if self.joined:
+            return models.JoinedCrossSections.objects.filter(joined=self.analysis)
+        return models.TabulatedCrossSections.objects.filter(crosssectionanalyses=self.analysis)
+
+    def _in_window(self, queryset, key):
+        """Rows active in the window, one for each `key`. The tables have no
+        insertion time: of a value and its correction, the one that expired
+        first is the one that was active at the beginning of the window."""
+        rows = {}
+        for r in models.active(queryset, self.window).order_by("pk"):
+            old = rows.get(getattr(r, key))
+            if old is None or (r.time_exp is not None and (old.time_exp is None or r.time_exp < old.time_exp)):
+                rows[getattr(r, key)] = r
+        return rows
+
+    def rows(self):
+        if self._rows is None:
+            rows = self._in_window(self._query().only(
+                "number", "energy", "avg_abs_coef", "re_alpha", "im_alpha", "time_exp"), "number")
+            self._rows = sorted((r for r in rows.values() if r.energy is not None), key=lambda r: r.energy)
+        return self._rows
+
+    def energies(self):
+        return [number(r.energy) for r in self._sigma_rows()]
+
+    def sigma(self):
+        return [number(r.avg_abs_coef, MB_PER_A2) for r in self._sigma_rows()]
+
+    def _sigma_rows(self):
+        return [r for r in self.rows() if r.avg_abs_coef is not None]
+
+    def alpha_rows(self):
+        return [r for r in self.rows() if r.re_alpha is not None and r.im_alpha is not None]
+
+    def tensors(self):
+        """[(energy, the 18 components), ...]"""
+        c = models.TENSOR_COMPONENTS
+        if self.joined:
+            rows = self._in_window(self._query().only("number", "energy", "time_exp", *c), "number")
+            pairs = [(r.energy, r) for r in rows.values()]
+        else:
+            by_row = self._in_window(models.TabulatedPolarizabilities.objects.filter(
+                tabulatedcrosssections__crosssectionanalyses=self.analysis), "tabulatedcrosssections_id")
+            pairs = [(r.energy, by_row[r.pk]) for r in self.rows() if r.pk in by_row]
+        result = [(e, [getattr(t, name) for name in c]) for e, t in pairs if e is not None]
+        return sorted((p for p in result if None not in p[1]), key=lambda p: p[0])
+
+
+class Parameter(object):
+    """A Parameters element of a state, from a spectrum."""
+    columns = []
+
+    def __init__(self, spectrum):
+        self.spectrum = spectrum
+        self.method = spectrum.method
+        self.refs = spectrum.refs
+
+    @property
+    def comment(self):
+        return self.text + " From the %s %s%s." % (
+            self.spectrum.kind, self.spectrum.key, " (recommended)" if self.spectrum.recommended else "")
+
+    def value(self):
+        return None
+
+    def table(self):
+        return []
+
+    def matrix(self):
+        return [v for _, values in self.table() for v in values]
+
+    def rows(self):
+        return [e for e, _ in self.table()]
+
+    def nrows(self):
+        return len(self.table())
+
+    def ncols(self):
+        return len(self.columns)
+
+
+class StaticPolarizability(Parameter):
+    name = "static polarizability, average over the orientations"
+    text = "Static (zero frequency) electronic polarizability Tr(alpha)/3, in atomic units (bohr^3)."
+
+    def value(self):
+        rows = self.spectrum.alpha_rows()
+        return number(rows[0].re_alpha, AU_PER_A3) if rows and rows[0].energy == 0 else None
+
+
+class MeanPolarizability(Parameter):
+    name = "dynamic polarizability, average over the orientations"
+    text = ("Complex dynamic electronic polarizability Tr(alpha)/3, in atomic units (bohr^3). A row for each "
+            "photon energy; RowRefs are the energies in eV, ColRefs the real and the imaginary part." + SIGN)
+    columns = ["re_alpha", "im_alpha"]
+    _table = None
+
+    def table(self):
+        if self._table is None:
+            self._table = [(number(r.energy), (number(r.re_alpha, AU_PER_A3), number(r.im_alpha, AU_PER_A3)))
+                           for r in self.spectrum.alpha_rows()]
+        return self._table
+
+
+class TensorPolarizability(Parameter):
+    name = "dynamic polarizability tensor"
+    text = ("Complex dynamic electronic polarizability tensor alpha_ij, in atomic units (bohr^3), in the "
+            "Cartesian frame of the MoleculeStructure of the state the calculation belongs to. A row for each "
+            "photon energy; RowRefs are the energies in eV, ColRefs the real (re_ij) and imaginary (im_ij) "
+            "parts: i direction of the field, j direction of the induced dipole." + SIGN)
+    columns = models.TENSOR_COMPONENTS
+    _table = None
+
+    def table(self):
+        if self._table is None:
+            self._table = [(number(e), [number(v, AU_PER_A3) for v in values])
+                           for e, values in self.spectrum.tensors()]
+        return self._table
+
+
+def spectra_of(state_ids, window):
+    """All the spectra of the given states public and active in the window."""
+    public = lambda prefix: models.public_filter(window, prefix=prefix + "state__task__")
+    raw = models.active(models.CrossSectionAnalyses.objects.filter(state__in=state_ids), window).filter(public(""))
+    joined = models.active(models.JoinedCrossSectionAnalyses.objects.filter(state__in=state_ids), window) \
+        .filter(public(""), public("source__")) \
+        .filter(models.Q(source_cap__isnull=True) | public("source_cap__")) \
+        .select_related("source", "source_cap")
+    return sorted((Spectrum(a, window) for a in list(joined) + list(raw)), key=Spectrum.rank)
+
+
+def attach(states, window, requested):
+    """Choose the spectra of the exported `states` of a species (after
+    queryfunc.select_repetitions, which sets repetition_ids) and set their
+    Parameters. Returns the list of Spectrum to export, each once."""
+    groups = {s.state_id: set(getattr(s, "repetition_ids", ())) | {s.state_id} for s in states}
+    everything = spectra_of(set().union(*groups.values()) if groups else set(), window)
+    exported = {}
+    # the states named in the query first: a spectrum goes to its own state
+    for state in sorted(states, key=lambda s: not (groups_own(s) & requested)):
+        own = groups_own(state)
+        named = bool(own & requested)
+        group = [s for s in everything if s.own_state_id in groups[state.state_id] | own]
+        if not group:
+            continue
+        best = group[0]
+        chosen = [s for s in group if s.own_state_id in own] if named else [best]
+        state.Parameters = []
+        for s in chosen:
+            if s.key in exported:
+                continue
+            exported[s.key] = s
+            s.state_id = state.state_id
+            s.recommended = s is best
+            notes = ["Recommended spectrum of this state." if s is best else
+                     "Not the recommended spectrum of this state, which is: %s." % best.label()]
+            if s.own_state_id not in own:
+                notes.append("Computed for another repetition of this state, MoleculeStateID %d." % s.own_state_id)
+            others = [o.label() for o in group if o not in chosen and o is not best]
+            if others:
+                notes.append("Other spectra, not exported here: %s." % "; ".join(others))
+            if not named:
+                notes.append("A query with MoleculeStateID = %d returns all the spectra of that state, with the "
+                             "full polarizability tensors." % s.own_state_id)
+            s.comment = " ".join(notes)
+            s.tensor = named
+            alpha = models.active(s._query().filter(re_alpha__isnull=False), window)
+            if not alpha.exists():
+                continue               # only the cross section is known
+            if alpha.filter(energy=0).exists():
+                state.Parameters.append(StaticPolarizability(s))
+            state.Parameters.append(MeanPolarizability(s))
+            if named:
+                state.Parameters.append(TensorPolarizability(s))
+    return list(exported.values())
+
+
+def groups_own(state):
+    """Ids of the stored states merged in an exported state."""
+    opt = getattr(state, "merged_optimization", None)
+    return {state.state_id} | ({opt.state_id} if opt is not None else set())

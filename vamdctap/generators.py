@@ -80,6 +80,17 @@ def makeloop(keyword, G, *args):
                 olist[k].append("")
     return olist
 
+def wrapList(values, width=10):
+    """Text of a whitespace-separated list, `width` values on each line (0: a
+    single line). Lists of thousands of values on one line are valid, but no
+    viewer shows them well."""
+    values = [str(v) for v in values]
+    width = int(width or 0)
+    if not width or len(values) <= width:
+        return " ".join(values)
+    return "\n" + "\n".join(" ".join(values[i:i + width]) for i in range(0, len(values), width)) + "\n"
+
+
 def GetValue(returnable_key, **kwargs):
     """
     the function that gets a value out of the query set, using the global name
@@ -504,15 +515,21 @@ def SelfSource(tap):
     The full URL is given in the tag UniformResourceIdentifier but you need
     to unescape ampersands and angle brackets to re-use it.
     Query was: %s
-    Query Store Link: https://querystore.vamdc.eu/GetUUIDByToken?queryToken=%s
-    </Comments>""" % (escape(tap.query), tap.token) )
+    Query Store Link: https://querystore.vamdc.eu/GetUUIDByToken?queryToken=%s%s
+    </Comments>""" % (escape(tap.query), tap.token,
+                      # optional text added by the node's setupResults()
+                      # (e.g. the data validity period for AsOfDate)
+                      "\n    " + escape(tap.selfsource_comments)
+                      if getattr(tap, 'selfsource_comments', None) else "") )
     result.append('<Year>%s</Year>'%now.year)
     result.append('<Category>database</Category>')
     result.append('<UniformResourceIdentifier>')
     result.append(escape(tap.fullurl))
     result.append('</UniformResourceIdentifier>')
     result.append('<ProductionDate>%s</ProductionDate>'%now.date().isoformat())
-    result.append('<Authors><Author><Name>N.N.</Name></Author></Authors>')
+    # the author of the database (setting SELF_SOURCE_AUTHOR), N.N. if unknown
+    result.append('<Authors><Author><Name>%s</Name></Author></Authors>'
+                  % escape(getattr(settings, 'SELF_SOURCE_AUTHOR', None) or 'N.N.'))
     result.append('</Source>')
     return ''.join(result)
 
@@ -944,15 +961,30 @@ def XsamsMCSBuild(Molecule):
     yield '<InChIKey>%s</InChIKey>\n' % G("MoleculeInChIKey")
     yield makeReferencedTextType('CASRegistryNumber','MoleculeCASRegistryNumber',G)
     yield makeOptionalTag('CNPIGroup','MoleculeCNPIGroup',G)
-    yield '<VAMDCSpeciesID>%s</VAMDCSpeciesID>\n' % G("MoleculeVAMDCSpeciesID")
+    # optional in XSAMS: omitted rather than empty when the node has none
+    yield makeOptionalTag('VAMDCSpeciesID','MoleculeVAMDCSpeciesID',G)
 
     yield makePartitionfunc("MoleculePartitionFunction", G)
 
-    cont, ret = checkXML(G("MoleculeStructure"), 'CML')
-    if cont:
-        yield '<MoleculeStructure>\n'
-        yield ret
-        yield '</MoleculeStructure>\n'
+    structures = G("MoleculeStructure")
+    if not isinstance(structures, (list, tuple)):
+        # a single object with a CML() method (the original NodeSoftware
+        # behaviour); a missing returnable comes back as a string
+        structures = [structures] if hasattr(structures, 'CML') else []
+    for structure in structures:
+        # several structures (one per electronic state) are allowed by XSAMS:
+        # each one may carry electronicStateRef, methodRef and SourceRefs
+        cont, ret = checkXML(structure, 'CML')
+        if cont:
+            attrs = ''
+            method = getattr(structure, 'methodRef', None)
+            state = getattr(structure, 'electronicStateRef', None)
+            if method: attrs += ' methodRef="M%s-%s"' % (NODEID, method)
+            if state: attrs += ' electronicStateRef="S%s-%s"' % (NODEID, state)
+            yield '<MoleculeStructure%s>' % attrs
+            yield makeSourceRefs(getattr(structure, 'SourceRefs', None))
+            yield ret
+            yield '</MoleculeStructure>\n'
 
     cont, ret = checkXML(G('NormalModes'))
     if cont:
@@ -1113,37 +1145,43 @@ def XsamsMSBuild(MoleculeState):
         # the decay attr is a string, either: 'total', 'totalRadiative' or 'totalNonRadiative'
         yield makeDataType('LifeTime','MoleculeStateLifeTime', G, extraAttrs={'decay':G('MoleculeStateLifeTimeDecay')})
     if hasattr(MoleculeState, "Parameters"):
+        # Each Parameter is one XSAMS Parameters element with one value, one set of vectors
+        # or one matrix. Keywords: MoleculeStateParameter... of the VAMDC dictionary;
+        # MoleculeStateParametersName is the Name element, which the dictionary lacks.
         for Parameter in makeiter(MoleculeState.Parameters):
             cont, ret = checkXML(Parameter)
             if cont:
                 yield ret
                 continue
             GP = lambda name: GetValue(name, Parameter=Parameter)
-            yield makePrimaryType("Parameters","MoleculeStateParameters", GP)
-            if GP("MoleculeStateParametersValueData"):
-                yield makeDataType("ValueData", "MoleculeStateParametersValueData", GP)
-            if GP("MoleculeStateParametersVectorData"):
-                yield makePrimaryType("VectorData", "MoleculeStateParametersVectorData", GP, extraAttr={"units":GP("MoleculeStateParametersVectorUnits")})
-                if hasattr(Parameter, "Vector"):
-                    for VectorValue in makeiter(Parameter.Vector):
-                        GPV = lambda name: GetValue(name, VectorValue)
-                        yield makePrimaryType("Vector", "MoleculeStateParameterVector", GPV,
-                                              extraAttr={"ref":GPV("MoleculeStateParameterVectorRef"),
-                                                         "x3":GPV("MoleculeStateParameterVectorX3"),
-                                                         "y3":GPV("MoleculeStateParameterVectorY3"),
-                                                         "z3":GPV("MoleculeStateParameterVectorZ3")})
-                        yield "</Vector>"
-                yield "</VectorData>"
-            if GP("MoleculeStateParametersMatrixData"):
-                yield makePrimaryType("MatrixData", "MoleculeStateParametersMatrixData", GP,
-                                      extraAttr={"units":GP("MoleculeStateParametersMatrixUnits"),
-                                                 "nrows":GPV("MoleculeStateParametersMatrixNrows"),
-                                                 "ncols":GP("MoleculeStateParametersMatrixNcols"),
-                                                 "form":GP("MoleculeStateParametersMatrixForm"),
-                                                 "values":GP("MoleculeStateParametersMatrixValues")})
-                yield "<RowRefs>%s</RowRefs>" % GP("MoleculeStateParametersMatrixDataRowRefs") # space-separated list of strings
-                yield "<ColRefs>%s</ColRefs>" % GP("MoleculeStateParametersMatrixDataColRefs") # space-separated list of strings
-                yield "<Matrix>%s</Matrix>" % GP("MoleculeStateParametersMatrixDataMatrix") # space-separated list of strings
+            yield makePrimaryType("Parameters", "MoleculeStateParameters", GP)
+            yield makeOptionalTag("Name", "MoleculeStateParametersName", GP)
+            if GP("MoleculeStateParameterValueData"):
+                yield makeDataType("ValueData", "MoleculeStateParameterValueData", GP)
+            elif hasattr(Parameter, "Vector"):
+                yield makePrimaryType("VectorsData", "MoleculeStateParameterVectorData", GP,
+                                      extraAttr={"units":GP("MoleculeStateParameterVectorDataUnits") or "unitless"})
+                for VectorValue in makeiter(Parameter.Vector):
+                    GPV = lambda name: GetValue(name, VectorValue=VectorValue)
+                    yield makePrimaryType("Vector", "MoleculeStateParameterVector", GPV,
+                                          extraAttr={"ref":GPV("MoleculeStateParameterVectorRef"),
+                                                     "x3":GPV("MoleculeStateParameterVectorX3"),
+                                                     "y3":GPV("MoleculeStateParameterVectorY3"),
+                                                     "z3":GPV("MoleculeStateParameterVectorZ3")})
+                    yield "</Vector>"
+                yield "</VectorsData>"
+            elif GP("MoleculeStateParameterMatrix"):
+                yield makePrimaryType("MatrixData", "MoleculeStateParameterMatrix", GP,
+                                      extraAttr={"units":GP("MoleculeStateParameterMatrixUnits") or "unitless",
+                                                 "nrows":GP("MoleculeStateParameterMatrixNrows"),
+                                                 "ncols":GP("MoleculeStateParameterMatrixNcols"),
+                                                 "form":GP("MoleculeStateParameterMatrixForm"),
+                                                 "values":GP("MoleculeStateParameterMatrixValues")})
+                # whitespace-separated lists; a line for each row of the matrix
+                for tag, key, width in (("RowRefs", "RowRefs", 10), ("ColRefs", "ColRefs", 0),
+                                        ("Matrix", "", GP("MoleculeStateParameterMatrixNcols"))):
+                    yield "<%s>%s</%s>" % (tag, escape(wrapList(
+                        makeiter(GP("MoleculeStateParameterMatrix" + key)), width)), tag)
                 yield "</MatrixData>"
             yield "</Parameters>"
     yield '  </MolecularStateCharacterisation>\n'
@@ -1486,45 +1524,41 @@ def XsamsRadTrans(RadTrans):
 
 def makeDataSeriesType(tagname, keyword, G):
     """
-    Creates the dataseries type
+    Creates the dataseries type: a list of values, or a linear sequence, or the
+    name of a file (one of them, in this order), then the accuracy.
     """
     result=[]
     dic = {}
-    xpara = G("%sParameter" % keyword)
+    # the "parameter" attribute names the quantity: keyword ...Name of the VAMDC
+    # dictionary (...Parameter was used here before)
+    xpara = G("%sName" % keyword) or G("%sParameter" % keyword)
     if xpara:
-        dic["parameter"] = "%sParameter" % keyword
+        dic["parameter"] = xpara
     xunits = G("%sUnit" % keyword)
     if xunits:
         dic["units"] = xunits
-    xid = G("%sID" % keyword)
-    if xid:
-        dic["id"] = "%s-%s" % (NODEID, xid)
     result.append(makePrimaryType("%s" % tagname, "%s" % keyword, G, extraAttr=dic))
 
     dlist = makeiter(G("%s" % keyword))
-    if dlist:
-        result.append("<DataList count='%s'>%s</DataList>" % (G("%sN" % keyword), " ".join(str(d) for d in dlist)))
-
-    csec = G("%sLinearA0" % keyword) and G("%sLinearA1" % keyword)
-    if csec:
-        dic = {"initial":G("%sLinearInitial" % keyword), "increment":G("%sLinearIncrement" % keyword)}
-        nx = G("%sLinearCount" % keyword)
-        if nx:
-            dic["count"] = nx
-        xunits = G("%sLinearUnits" % keyword)
-        if xunits:
-            dic["units"] = xunits
-        result.append(makePrimaryType("LinearSequence", "%sLinear" % keyword, G, extraAttr=dic))
-        result.append("</LinearSequence>")
+    # GetValue returns a zero as the (true) string '0' or '0.0'
+    initial, increment = G("%sLinearInitial" % keyword), G("%sLinearIncrement" % keyword)
     dfile = G("%sDataFile" % keyword)
-    if dfile:
-        result.append("<DataFile>%s</DataFile>" % dfile)
+    if dlist:
+        result.append("<DataList count='%s'>%s</DataList>" % (
+            G("%sN" % keyword) or len(dlist), wrapList(dlist)))
+    elif initial and increment:
+        result.append('<LinearSequence count="%s" initial="%s" increment="%s"/>' % (
+            G("%sLinearCount" % keyword), initial, increment))
+    elif dfile:
+        result.append("<DataFile>%s</DataFile>" % escape(str(dfile)))
+
     elist = makeiter(G("%sErrorList" % keyword))
-    if elist:
-        result.append("<ErrorList n='%s' units='%s'>%s</ErrorList>" % (G("%sErrorListN" % keyword), G("%sErrorListUnits" % keyword), " ".join(str(e) for e in elist)))
     err = G("%sError" % keyword)
-    if err:
-        result.append("<Error>%s</Error>" % err)
+    if elist:
+        result.append("<Accuracy><ErrorList count='%s'>%s</ErrorList></Accuracy>" % (
+            len(elist), " ".join(str(e) for e in elist)))
+    elif err:
+        result.append("<Accuracy><ErrorValue>%s</ErrorValue></Accuracy>" % err)
 
     result.append("</%s>" % tagname)
     return ''.join(result)
@@ -1571,7 +1605,7 @@ def XsamsRadCross(RadCross):
             dic["groupLabel"] = "%s" % group
 
         yield makePrimaryType("AbsorptionCrossSection", "CrossSection", G, extraAttr=dic)
-        yield "<Description>%s</Description>" % G("CrossSectionDescription")
+        yield makeOptionalTag("Description", "CrossSectionDescription", G)
 
         yield makeDataSeriesType("X", "CrossSectionX", G)
         yield makeDataSeriesType("Y", "CrossSectionY", G)
@@ -1587,15 +1621,16 @@ def XsamsRadCross(RadCross):
             yield "</Species>"
 
         # Note - XSAMS dictates a list of BandAssignments here; but this is probably unlikely to
-        # be used; so for simplicity we only assume one band assignment here.
+        # be used; so for simplicity we only assume one band assignment here (none without data).
 
-        yield makePrimaryType("BandAssignment", "CrossSectionBand", G, extraAttr={"name":G("CrossSectionBandName")})
+        modes = makeiter(getattr(RadCros, "BandModes", None))
+        if modes or G("CrossSectionBandName") or G("CrossSectionBandCentre") or G("CrossSectionBandWidth"):
+            yield makePrimaryType("BandAssignment", "CrossSectionBand", G, extraAttr={"name":G("CrossSectionBandName")})
 
-        yield makeDataType("BandCentre", "CrossSectionBandCentre", G)
-        yield makeDataType("BandWidth", "CrossSectionBandWidth", G)
+            yield makeDataType("BandCentre", "CrossSectionBandCentre", G)
+            yield makeDataType("BandWidth", "CrossSectionBandWidth", G)
 
-        if hasattr(RadCros, "Modes"):
-            for BandMode in RadCros.BandModes:
+            for BandMode in modes:
 
                 cont, ret = checkXML(BandMode)
                 if cont:
@@ -1605,13 +1640,15 @@ def XsamsRadCross(RadCross):
                 GM = lambda name: GetValue(name, BandMode=BandMode)
                 yield makePrimaryType("Modes", "CrossSectionBandMode", GM, extraAttr={"name":GM("CrossSectionBandModeName")})
 
-                for deltav, modeid in makeloop("CrossSectionBandMode", GM, "DeltaV", "DeltaVModeID"):
+                deltavs = makeiter(GM("CrossSectionBandModeDeltaV"))
+                modeids = makeiter(GM("CrossSectionBandModeDeltaVID")) or [None] * len(deltavs)
+                for deltav, modeid in zip(deltavs, modeids):
                     if modeid:
-                        yield "<DeltaV modeID=V%s-%s>%s</DeltaV>" % (deltav, NODEID, modeid)
+                        yield '<DeltaV modeID="V%s-%s">%s</DeltaV>' % (NODEID, modeid, deltav)
                     else:
                         yield "<DeltaV>%s</DeltaV>" % deltav
                 yield "</Modes>"
-        yield "</BandAssignment>"
+            yield "</BandAssignment>"
         yield "</AbsorptionCrossSection>"
 
 
@@ -2004,7 +2041,7 @@ def XsamsMethods(Methods):
 
         yield makeSourceRefs( G('MethodSourceRef') )
         yield """<Category>%s</Category>\n<Description>%s</Description>\n"""\
-             % (G('MethodCategory'), G('MethodDescription'))
+             % (G('MethodCategory'), escape(str(G('MethodDescription'))))
         yield '</Method>\n'
     yield '</Methods>\n'
 
@@ -2057,6 +2094,8 @@ def Xsams(tap, HeaderInfo=None, Sources=None, Methods=None, Functions=None,
         for Molecule in Molecules:
             Molecule.States = []
             Molecule.NormalModes = []
+            # structures refer to the states (electronicStateRef)
+            Molecule.MoleculeStructures = []
 
     if not requestables or 'sources' in requestables:
         log.debug('Working on Sources.')

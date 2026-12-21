@@ -1,0 +1,22 @@
+# Exact versions of the last tested build of the vamdc image (2026-12-04: patch releases).
+# Generated with: docker run --rm --entrypoint python gmulas/vamdc-pah-dev -m pip list --path /usr/local/lib/python3.13/dist-packages --format=freeze
+# (from dockerfiles/requirements/ of the stack; see README.md here)
+asgiref==3.13.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+Django==5.2.20
+idna==3.21
+latexcodec==3.0.1
+mod_wsgi==6.1.1
+mysqlclient==2.3.2
+packaging==26.4
+pip==26.3
+pybtex==0.26.1
+pyparsing==3.3.3
+PyYAML==6.0.4
+requests==2.34.2
+setuptools==84.2.1
+six==1.17.0
+sqlparse==0.6.1
+urllib3==2.8.0
+wheel==0.48.0
