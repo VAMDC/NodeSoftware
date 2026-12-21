@@ -196,7 +196,7 @@ def makePartitionfunc(keyword, G):
         unit = makeiter(unit,Npf)
 
     string = ''
-    for i in xrange(Npf):
+    for i in range(Npf):
         string += '<PartitionFunction>'
         if len(comments)>i and comments[i]: string += '<Comments>%s</Comments>' % comments[i]
         string += '<T units="%s"><DataList>' % (unit[i] if (len(unit)>i and unit[i]) else 'K')
@@ -280,6 +280,10 @@ def makeRepeatedDataType(tagname, keyword, G, extraAttr={}):
         elif len(v)<l: v*=l
         extraAttr[k] = v
 
+    acc_conf = makeiter(G(keyword + 'AccuracyConfidence'), l)
+    acc_rel = makeiter(G(keyword + 'AccuracyRelative'), l)
+    acc_typ = makeiter(G(keyword + 'AccuracyType'), l)
+
     string = ''
     for i, val in enumerate(value):
         string += '<%s' % tagname
@@ -296,11 +300,13 @@ def makeRepeatedDataType(tagname, keyword, G, extraAttr={}):
         string += '<Value units="%s">%s</Value>' % (unit[i] or 'unitless', val)
         string += makeEvaluation( keyword, G, j=i)
 
-        # This is broken, makes empty <Accuracy/>.
-        # TODO: Proper solution is to add j-parameter to makeAccuracy(), similar to makeEvalution()
-        #if acc[i] is not None:
-        #    string += '<Accuracy>%s</Accuracy>' % acc[i]
-
+        # GetValue() gives '' for unset keywords, which must not become an empty <Accuracy/>
+        if acc[i] is not None and acc[i] != '':
+            string += '<Accuracy'
+            if acc_conf[i]: string += ' confidenceInterval="%s"' % acc_conf[i]
+            if acc_typ[i]: string += ' type="%s"' % acc_typ[i]
+            if acc_rel[i]: string += ' relative="true"'
+            string += '>%s</Accuracy>' % acc[i]
 
         string += '</%s>' % tagname
     return string

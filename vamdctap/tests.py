@@ -37,7 +37,7 @@ try:
 except:
     NODEID = RETURNABLES["TempNodeID"]
 
-from nodes.ExampleNode.node import queryfunc
+queryfunc = import_module(settings.NODEPKG + ".queryfunc")
 
 if not hasattr(settings, "EXAMPLENODE") or not settings.EXAMPLENODE:
     print("Error: The NodeSoftware unit tests must be run from nodes/ExampleNode.")
@@ -185,12 +185,13 @@ class TestGenHelpers(TestGen):
         tap = self.Test() # make a fake tap object
         tap.query = "SELECT * from test"
         tap.fullurl = "localhost:test"
+        tap.token = "TestNode:abc:get"
         now = datetime.now() #
         stamp = now.date().isoformat() + '-%s-%s-%s'%(now.hour,now.minute,now.second)
         year = now.year
         date = now.date().isoformat()
         self.assertEqual(generators.SelfSource(tap),
-                         '<Source sourceID="BTestNode-%s">\n    <Comments>\n    This Source is a self-reference.\n    It represents the database and the query that produced the xml document.\n    The sourceID contains a timestamp.\n    The full URL is given in the tag UniformResourceIdentifier but you need\n    to unescape ampersands and angle brackets to re-use it.\n    Query was: SELECT * from test\n    </Comments><Year>%s</Year><Category>database</Category><UniformResourceIdentifier>localhost:test</UniformResourceIdentifier><ProductionDate>%s</ProductionDate><Authors><Author><Name>N.N.</Name></Author></Authors></Source>' % (stamp, year, date))
+                         '<Source sourceID="BTestNode-%s">\n    <Comments>\n    This Source is a self-reference.\n    It represents the database and the query that produced the xml document.\n    The sourceID contains a timestamp.\n    The full URL is given in the tag UniformResourceIdentifier but you need\n    to unescape ampersands and angle brackets to re-use it.\n    Query was: SELECT * from test\n    Query Store Link: https://querystore.vamdc.eu/GetUUIDByToken?queryToken=TestNode:abc:get\n    </Comments><Year>%s</Year><Category>database</Category><UniformResourceIdentifier>localhost:test</UniformResourceIdentifier><ProductionDate>%s</ProductionDate><Authors><Author><Name>N.N.</Name></Author></Authors></Source>' % (stamp, year, date))
     def test_parityLabel(self):
         self.assertEqual(generators.parityLabel(1), "odd")
         self.assertEqual(generators.parityLabel(2), "even")
@@ -239,7 +240,7 @@ class TestTagMakers(TestGen):
                    {"TestAccuracyMethod":"Test.method","TestAccuracyComment":"Test.comment","TestAccuracyRef":"Test.refs",
                     "TestAccuracyType":"Test.type","TestAccuracyRelative":"Test.relative", "TestAccuracyErrorList":"Test.errorlist","TestAccuracyErrorListN":"Test.errorN",
                     "TestAccuracyErrorFile":"Test.errorfile", "TestAccuracyErrorValue":"Test.errorvalue"})
-        self.assertEqual(generators.makeDataSeriesAccuracyType("Test", G),
+        self.assertXMLEqual(generators.makeDataSeriesAccuracyType("Test", G),
                          '<Accuracy methodRef="MTestNode-TestMetod" relative="rel" type="typ"><Comments>TestComment</Comments><SourceRef>BTestNode-ref1</SourceRef><SourceRef>BTestNode-ref2</SourceRef><ErrorList count=\'2\'>1 2</ErrorList></Accuracy>')
     def test_makeEvaluation(self):
         G = self.G({"eval":[1,2], "method":["ex","ex"],"recommended":["true","false"],"refs":["ref1","ref2"], "comment":"Comment"},
@@ -265,7 +266,7 @@ class TestTagMakers(TestGen):
         G = self.G({"lsl":1,"lslsymb":"LSL","lss":2,"lsmultiplicity":2,"lsseniority":2,"jj":[1,2],"j1j2":[1,2],"k":1,"jkj":3,
                     "jks":2,"lkl":1,"lkk":2,"lklsymb":"LKL","lks2":1,"label":"LS"},
                    {"TestLSL":"Test.lsl", "TestLSLSymbol":"Test.lslsymb","TestLSS":"Test.lss","TestLSMultiplicity":"Test.lsmultiplicity","TestLSSeniority":"Test.lsseniority",
-                    "TestJJ":"Test.jj","TestJ1J2":"Test.j1j2","TestK":"Test.k","TestJKJ":"Test.jkj","TestJKS":"Test.jks","TestLKL":"Test.lkl","TestLKK":"Test.lkk",
+                    "TestJJ":"Test.jj","TestJ1J2":"Test.j1j2","TestJKK":"Test.k","TestJKJ":"Test.jkj","TestJKS":"Test.jks","TestLKL":"Test.lkl","TestLKK":"Test.lkk",
                     "TestLKLSymbol":"Test.lklsymb","TestLKS2":"Test.lks2","TestLabel":"Test.label"})
         self.assertEqual(generators.makeTermType("testtag", "Test", G),
                          '<testtag><LS><L><Value>1</Value><Symbol>LSL</Symbol></L><S>2</S><Multiplicity>2</Multiplicity><Seniority>2</Seniority></LS><jj><j>1</j><j>2</j></jj><J1J2><j>1</j><j>2</j></J1J2><jK><j>3</j><S2>2</S2><K>1</K></jK><LK><L><Value>1</Value><Symbol>LKL</Symbol></L><K>2</K><S2>1</S2></LK><TermLabel>LS</TermLabel></testtag>')
@@ -274,7 +275,7 @@ class TestTagMakers(TestGen):
                     "jks":2,"lkl":1,"lkk":2,"lklsymb":"LKL","lks2":1,"label":"LS",
                     "id":"TestID","principalqn":3,"orbitalangmom":2,"orbitalangmomsymbol":"test","numelectrons":2,"parity":2,"kappa":0.1,"totalangmom":2},
                    {"TestLSL":"Test.lsl", "TestLSLSymbol":"Test.lslsymb","TestLSS":"Test.lss","TestLSMultiplicity":"Test.lsmultiplicity","TestLSSeniority":"Test.lssniority",
-                    "TestJJ":"Test.jj","TestJ1J2":"Test.j1j2","TestK":"Test.k","TestJKJ":"Test.jkj","TestJKS":"Test.jks","TestLKL":"Test.lkl","TestLKK":"Test.lkk",
+                    "TestJJ":"Test.jj","TestJ1J2":"Test.j1j2","TestJKK":"Test.k","TestJKJ":"Test.jkj","TestJKS":"Test.jks","TestLKL":"Test.lkl","TestLKK":"Test.lkk",
                     "TestLKLSymbol":"Test.lklsymb","TestLKS2":"Test.lks2","TestLabel":"Test.label",
                     "TestID":"Test.id","TestPrincipalQN":"Test.principalqn","TestOrbitalAngMom":"Test.orbitalangmom","TestOrbitalAngmomSymbol":"Test.orbitalangmomsymbol",
                     "TestNumberOfElectrons":"Test.numelectrons","TestParity":"Test.parity","TestKappa":"Test.kappa","TestTotalAngularMomentum":"Test.totalangmom","TestTerm":"Test.term"})
@@ -297,7 +298,7 @@ class TestTagMakers(TestGen):
         kdict.update(kdict4)
         kdict.update(kdict5)
         G = self.G(odict, kdict)
-        self.assertEqual(generators.makeNormalMode(G),
+        self.assertXMLEqual(generators.makeNormalMode(G),
                          '<NormalMode methodRef="MTestNode-TestMethod" electronicStateRef="STestNode-2" id="VTestNode-42" pointGroupSymmetry="1"><Comments>TestComment</Comments><SourceRef>BTestNode-ref1</SourceRef><SourceRef>BTestNode-ref2</SourceRef><HarmonicFrequency methodRef="MTestNode-ex"><Comments>Comment</Comments><SourceRef>BTestNode-ref1</SourceRef><SourceRef>BTestNode-ref2</SourceRef><Value units="K">42</Value><Evaluation methodRef="ex" recommended="true"><SourceRef>BTestNode-ref1</SourceRef><SourceRef>BTestNode-ref2</SourceRef><Comments>Comment</Comments><Quality>1</Quality></Evaluation><Evaluation methodRef="ex" recommended="true"><SourceRef>BTestNode-ref1</SourceRef><SourceRef>BTestNode-ref2</SourceRef><Comments>Comment</Comments><Quality>2</Quality></Evaluation><Accuracy confidenceInterval="1" type="1" relative="true">1</Accuracy><Accuracy confidenceInterval="2" type="2">2</Accuracy></HarmonicFrequency><Intensity methodRef="MTestNode-ex"><Comments>Comment</Comments><SourceRef>BTestNode-ref1</SourceRef><SourceRef>BTestNode-ref2</SourceRef><Value units="K">42</Value><Evaluation methodRef="ex" recommended="true"><SourceRef>BTestNode-ref1</SourceRef><SourceRef>BTestNode-ref2</SourceRef><Comments>Comment</Comments><Quality>1</Quality></Evaluation><Evaluation methodRef="ex" recommended="true"><SourceRef>BTestNode-ref1</SourceRef><SourceRef>BTestNode-ref2</SourceRef><Comments>Comment</Comments><Quality>2</Quality></Evaluation><Accuracy confidenceInterval="1" type="1" relative="true">1</Accuracy><Accuracy confidenceInterval="2" type="2">2</Accuracy></Intensity><DisplacementVectors methodRef="MTestNode-TestMethod" units="K"><Comments>TestComment</Comments><SourceRef>BTestNode-ref1</SourceRef><SourceRef>BTestNode-ref2</SourceRef><Vector ref="ref1" x3="1" y3="1" z3="1"></Vector><Vector x3="2" y3="2" z3="2"></Vector><Vector x3="3" y3="3" z3="3"></Vector></DisplacementVectors></NormalMode>')
     def test_makeCaseQNs(self):
         generators.XSAMS_VERSION = 0.3
@@ -340,7 +341,7 @@ class TestTagMakers(TestGen):
         kdict.update(kdict2)
         kdict.update(kdict3)
         G = self.G(odict, kdict)
-        self.assertEqual(generators.makeDataSeriesType("testtag", "Test", G),
+        self.assertXMLEqual(generators.makeDataSeriesType("testtag", "Test", G),
                          '<testtag methodRef="MTestNode-TestMethod" parameter="TestParameter" id="TestNode-42"><Comments>TestComment</Comments><SourceRef>BTestNode-ref1</SourceRef><SourceRef>BTestNode-ref2</SourceRef><DataList count=\'\'>1 2 3 4 5</DataList><LinearSequence methodRef="MTestNode-TestMethod" count="5" units="K" initial="2" increment="0.2"><Comments>TestComment</Comments><SourceRef>BTestNode-ref1</SourceRef><SourceRef>BTestNode-ref2</SourceRef></LinearSequence><DataFile>datafile</DataFile><ErrorList n=\'2\' units=\'K\'>0 1 0.2</ErrorList><Error>0.5</Error></testtag>')
 
 
@@ -383,11 +384,11 @@ class TestMainXSAMS(TestGen):
 
 class TestBibTex(TestCase):
    def test_callBibTex2XML(self):
-        import bibtextools
+        from vamdctap import bibtextools
         tbibtex = """@article{BDMQ,\n        Author = {{Bi{\\'e}mont}, E. and {Dutrieux}, {J.-F.} and {Martin}, I. and {Quinet}, P.},\n        Date-Modified = {2010-09-27 17:27:07 +0200},\n        Doi = {10.1088/0953-4075/31/15/006},\n        Journal = {Journal of Physics B Atomic Molecular Physics},\n        Month = aug,\n        Note = {(BDMQ)},\n        Pages = {3321-3333},\n        Title = {{Lifetime calculations in Yb II}},\n        Volume = 31,\n        Year = 1998,\n        Bdsk-Url-1 = {http://dx.doi.org/10.1088/0953-4075/31/15/006}}\n"""
         txml = u"""<Source sourceID="BExampleNode-BDMQ">\n<Authors>\n<Author><Name>E. Bi{\\\'e}mont</Name></Author><Author><Name>J.-F. Dutrieux</Name></Author><Author><Name>I. Martin</Name></Author><Author><Name>P. Quinet</Name></Author>\n</Authors><Title>Lifetime calculations in Yb II</Title>\n<Category>journal</Category>\n<Year>1998</Year>\n<SourceName>Journal of Physics B Atomic Molecular Physics</SourceName>\n<Volume>31</Volume>\n<PageBegin>3321</PageBegin>\n<PageEnd>3333</PageEnd>\n<UniformResourceIdentifier>http://dx.doi.org/10.1088/0953-4075/31/15/006</UniformResourceIdentifier>\n<DigitalObjectIdentifier>10.1088/0953-4075/31/15/006</DigitalObjectIdentifier>\n<BibTeX>@article{BDMQ,&#10;        Author = {{Bi{\\\'e}mont}, E. and {Dutrieux}, {J.-F.} and {Martin}, I. and {Quinet}, P.},&#10;        Date-Modified = {2010-09-27 17:27:07 +0200},&#10;        Doi = {10.1088/0953-4075/31/15/006},&#10;        Journal = {Journal of Physics B Atomic Molecular Physics},&#10;        Month = aug,&#10;        Note = {(BDMQ)},&#10;        Pages = {3321-3333},&#10;        Title = {{Lifetime calculations in Yb II}},&#10;        Volume = 31,&#10;        Year = 1998,&#10;        Bdsk-Url-1 = {http://dx.doi.org/10.1088/0953-4075/31/15/006}}&#10;</BibTeX></Source>"""
 #        self.maxDiff = None
-        self.assertEquals(txml, bibtextools.BibTeX2XML(tbibtex))
+        self.assertEqual(txml, bibtextools.BibTeX2XML(tbibtex))
 
 
 if __name__ == "__main__":
