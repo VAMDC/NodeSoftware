@@ -1882,8 +1882,8 @@ class VibrationalAnalysesHarmonic(models.Model):
     ``qual_index``, then the most recent; all of them when the state is
     named with MoleculeStateID, and only those named with
     ``MethodID = 'harmonic<id>'`` (``queryfunc.choose_harmonic``). The
-    quality index is changed in place only when no choice changes with it;
-    otherwise the analysis is expired and imported again, so that AsOfDate
+    quality index is changed in place only when no choice changes with it
+    (its value, written in the comments, is only advice); otherwise the analysis is expired and imported again, so that AsOfDate
     keeps giving the old answers.
     """
     vibrationalanalysesharmonic_id = models.AutoField(primary_key=True)

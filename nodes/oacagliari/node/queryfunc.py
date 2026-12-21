@@ -633,9 +633,9 @@ def choose_harmonic(analyses, own_ids, requested_states, requested_analyses):
 
 def harmonic_note(analysis, best, others):
     """Text for the Method of a harmonic analysis: which one it is, and the others."""
-    # not the value of the quality index: it may change in place when no
-    # choice changes, and the answers must not change with it
-    text = "harmonic vibrational analysis %d" % analysis.pk
+    # the quality index is advice of the curators, as in the comments of the
+    # repetitions: a change in place that changes no choice only changes this text
+    text = "harmonic vibrational analysis %d, quality index %s" % (analysis.pk, analysis.qual_index)
     if analysis.comments:
         text += " (%s)" % analysis.comments.strip()
     text += ": the recommended one of this state" if analysis is best else \
