@@ -58,6 +58,7 @@ REQUESTABLES = [req.lower() for req in [\
 
 # required by VAMDC-TAP since v12.07, which forbids text/xml for XSAMS
 XSAMS_MIMETYPE = 'application/x-xsams+xml'
+STREAM_CHUNK_SIZE = 64 * 1024
 
 def allowCORS(response):
     """ Browser clients (portals, validators) can only read responses with this header """
@@ -362,9 +363,21 @@ def sync(request):
         generator = Xsams(tap=tap,**querysets)
 
     def safe_generator():
+        # The generators yield thousands of tiny (often empty) strings. Passed on
+        # one by one, each is a write through the WSGI server and the proxy, and
+        # Caddy's encode never compresses a stream whose first write is short.
+        buf, size = [], 0
         try:
             for chunk in generator:
-                yield chunk
+                if isinstance(chunk, str):
+                    chunk = chunk.encode(settings.DEFAULT_CHARSET)
+                buf.append(chunk)
+                size += len(chunk)
+                if size >= STREAM_CHUNK_SIZE:
+                    yield b''.join(buf)
+                    buf, size = [], 0
+            if buf:
+                yield b''.join(buf)
         except GeneratorExit:
             log.info("Client disconnected during XML generation")
             return
