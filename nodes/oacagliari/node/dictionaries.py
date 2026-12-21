@@ -1,3 +1,29 @@
+"""Mapping between the VAMDC dictionary and the node's objects.
+
+NodeSoftware reads two dictionaries from this module:
+
+``RETURNABLES``
+    For each VAMDC dictionary keyword written in the XSAMS output, where the
+    value comes from: ``'Object.attribute'`` or ``'Object.method()'``, where
+    ``Object`` is the singular of a list returned by
+    ``queryfunc.setupResults`` (``Molecule`` / ``MolecularSpecies``,
+    ``MoleculeState``, ``NormalMode``, ``MoleculeStructure``, ``Method``,
+    ``Source``, ``RadCros`` (``spectra.Spectrum``), ``RadTran``
+    (``radtrans.IRFundamental``), ``Parameter``
+    (``spectra.Parameter``)). A value without a dot is written as a
+    constant (units, NodeID, fixed descriptions).
+
+``RESTRICTABLES``
+    For each VAMDC keyword accepted in the WHERE clause of a query, the
+    Django lookup path from :class:`~.node.models.MolecularSpecies` that it
+    filters. The keys are also declared in the VOSI capabilities.
+
+Units in the output: state energies 1/cm (converted from hartree in
+``queryfunc``), harmonic frequencies MHz (stored in cm-1), IR intensities
+km/mol, photon energies eV, cross sections Mb, polarizabilities atomic units
+(bohr^3), transition wavenumbers 1/cm, Einstein A 1/s.
+"""
+
 RETURNABLES = {
 'NodeID':'OACagliari',
 'MethodID':'Method.id',

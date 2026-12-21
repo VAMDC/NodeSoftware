@@ -1,3 +1,4 @@
+"""Django admin registrations of the node: none (the node only reads the database)."""
 from django.contrib import admin
 
 #import your models here like this:

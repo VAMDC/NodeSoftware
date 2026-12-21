@@ -1,11 +1,39 @@
-# This is an auto-generated Django model module.
-# You'll have to do the following manually to clean this up:
-#     * Rearrange models' order
-#     * Make sure each model has one field with primary_key=True
-# Feel free to rename the models, but don't rename db_table values or field names.
-#
-# Also note: You'll have to insert the output of 'django-admin.py sqlcustom [appname]'
-# into your database.
+"""Models of the node: the qchitool database, read only, and the objects of the XSAMS output.
+
+The node and qchitool are two Django projects on the same MariaDB database.
+The tables are created and written by qchitool (its migrations); the models
+here describe the subset the node needs, with the same ``db_table`` names,
+and must follow the schema when qchitool changes it. The node never writes.
+
+The module has three parts:
+
+* validity in time and publication: :class:`TimeWindow`,
+  :func:`active_filter`, :func:`active`, :func:`public_filter`,
+  :class:`TaskPublications`. Rows are never deleted: a wrong or replaced row
+  gets an expiry time ``time_exp``, and a query sees the rows active in its
+  window (now, or the AsOfDate of the query). Only tasks public in the window
+  are exported (access model).
+* plain in-memory objects read by the XSAMS generator through
+  ``dictionaries.RETURNABLES``: :class:`Method`, :class:`BibRef` and
+  :class:`Author` (Sources), :class:`NormalMode`,
+  :class:`MoleculeStructure`, :class:`ZeroPointMolecularStateClass`.
+* the Django models of the tables. The main chain is
+  :class:`MolecularSpecies` <- :class:`Tasks` (-> :class:`Calculations`,
+  :class:`TasksClasses`, :class:`TheoryLevelsTasks`) <-
+  :class:`ElectronicStates` <- :class:`VibrationalAnalysesHarmonic` <-
+  :class:`TabulatedVibrations`; a task has one :class:`Geometries` row; the
+  photoabsorption spectra hang from the states
+  (:class:`CrossSectionAnalyses`, :class:`JoinedCrossSectionAnalyses`).
+
+Units as stored: total energies in hartree, geometries in CML with
+coordinates in angstrom, harmonic frequencies in cm-1, IR intensities in
+km/mol, photon energies in eV, cross sections in A^2, polarizabilities in
+A^3.
+
+Models not listed above (dipole moments, ionisation energies, rotational
+constants, anharmonic analyses, resonances...) are mapped but not exported
+by the node.
+"""
 
 import ast  # literal_eval: stored values are data, never code
 from django.db import models
@@ -25,7 +53,18 @@ if os.getenv('ENV_USER_TZ', None):
     TIME_ZONE = os.getenv('ENV_USER_TZ') # changed to UTC
 
 class ZeroPointMolecularStateClass():
-    #object used for dissociation limit of ElectronicStates 
+    """The dissociation limit of a species, exported as an extra MolecularState.
+
+    Its energy is zero: the energies of the other states of the species
+    refer to it (StateEnergy energyOrigin), i.e. they are total energies
+    with zero at infinite separation of nuclei and electrons.
+
+    Args:
+        molecularspeciesID: the id of the species; the state id is
+            ``"Z<id>"``, which cannot collide with the numeric ids of the
+            stored states.
+    """
+    #object used for dissociation limit of ElectronicStates
     def __init__(self, molecularspeciesID):
         #There are only one dissociation limit ElectronicStates for each MolecularSpecies
         #used the prefix Z to avoid collision with other ID  
@@ -59,23 +98,42 @@ class TimeWindow(object):
         self.memo = {}  # see once()
 
     def is_snapshot(self):
+        """Whether the window is a single instant (start == end)."""
         return self.start == self.end
 
     def once(self, key, compute):
-        """compute() at the first call with this key, then the same result: for what a query
-        needs again and again (the references of a functional, the geometry of a task...).
-        A window lives as long as the query it belongs to."""
+        """Memoize a value for the lifetime of the window.
+
+        ``compute()`` at the first call with this key, then the same result:
+        for what a query needs again and again (the references of a
+        functional, the geometry of a task...). A window lives as long as the
+        query it belongs to.
+
+        Args:
+            key: any hashable key.
+            compute: callable without arguments.
+        """
         if key not in self.memo:
             self.memo[key] = compute()
         return self.memo[key]
 
 
 def active_filter(model, window, prefix=""):
-    """Q object selecting the rows of `model` active in `window`.
+    """Q object selecting the rows of a model active in a window.
 
-    Only the time_stamp/time_exp columns that the model actually has are
-    used. `prefix` allows filtering on a related model ("task__", ...).
-    A null time_stamp (legacy rows) counts as "always present".
+    A row is active if ``time_stamp <= window.end`` and
+    (``time_exp`` is null or ``time_exp >= window.start``). Only the
+    time_stamp/time_exp columns that the model actually has are used. A null
+    time_stamp (legacy rows) counts as "always present".
+
+    Args:
+        model: the Django model whose columns are tested.
+        window: a :class:`TimeWindow`.
+        prefix: lookup prefix to filter on a related model (``"task__"``,
+            ...), the model being the related one.
+
+    Returns:
+        django.db.models.Q
     """
     names = {f.name for f in model._meta.concrete_fields}
     q = Q()
@@ -92,6 +150,12 @@ def active_filter(model, window, prefix=""):
 # periods of that date, so a past answer is reproduced whatever was published
 # or withdrawn later.
 class TaskPublications(models.Model):
+    """A period in which a task is public (table ``task_publications``).
+
+    ``public_to`` null means public until further notice. Withdrawing a task
+    closes its period; publishing it again adds a new row. A task with no
+    period covering the window is private and is not exported.
+    """
     publication_id = models.AutoField(primary_key=True)
     task = models.ForeignKey('Tasks', on_delete=models.DO_NOTHING, related_name='publications')
     public_from = models.DateTimeField()
@@ -103,30 +167,64 @@ class TaskPublications(models.Model):
 
 
 def public_task_ids(window):
-    """Subquery: ids of the tasks public in `window` (some time in it)."""
+    """Subquery: ids of the tasks public at some instant of a window.
+
+    Args:
+        window: a :class:`TimeWindow`.
+
+    Returns:
+        QuerySet: of ``task_id`` values, usable in ``__in`` lookups.
+    """
     return (TaskPublications.objects.filter(public_from__lte=window.end)
             .filter(Q(public_to__isnull=True) | Q(public_to__gte=window.start)).values('task_id'))
 
 
 def public_filter(window, prefix=""):
-    """Q selecting the rows whose task (through `prefix`, e.g. "task__";
-    "" for Tasks itself) is public in `window`."""
+    """Q selecting the rows whose task is public in a window.
+
+    Args:
+        window: a :class:`TimeWindow`.
+        prefix: lookup path to the task, e.g. ``"task__"`` or
+            ``"state__task__"``; ``""`` for :class:`Tasks` itself.
+
+    Returns:
+        django.db.models.Q
+    """
     return Q(**{(prefix + 'task_id__in') if prefix else 'pk__in': public_task_ids(window)})
 
 
 def active(queryset, window=None):
-    """Restrict `queryset` to the rows active in `window` (default: now)."""
+    """Restrict a queryset to the rows active in a window (default: now).
+
+    See :func:`active_filter`.
+    """
     return queryset.filter(active_filter(queryset.model, window or TimeWindow()))
 
 
 def geometry_of(task, window):
-    """The geometry of a task active in `window`, or None."""
+    """The geometry of a task active in a window, or None (memoized in the window).
+
+    Returns:
+        Geometries or None
+    """
     return window.once(('geometry', task.pk), lambda: active(Geometries.objects.filter(task=task), window).first())
 
 
 def active_bibliographies(through_model, owner_field, owner, window=None):
-    """Bibliographies linked to `owner` through `through_model`, keeping only
-    the links and the bibliography entries active in `window`."""
+    """Bibliography entries linked to an object, active in a window.
+
+    Args:
+        through_model: the link model, e.g.
+            :class:`ElectronicStatesBibliographies`.
+        owner_field: the name of its foreign key to the owner, e.g.
+            ``"electronicstates"``.
+        owner: the owner object (or its pk).
+        window: a :class:`TimeWindow` (default: now).
+
+    Returns:
+        QuerySet: of :class:`Bibliography`; both the links and the entries
+        must be active.
+    """
     links = active(through_model.objects.filter(**{owner_field: owner}), window)
     return active(Bibliography.objects.filter(pk__in=links.values("bibliography")), window)
 
@@ -141,11 +239,13 @@ class GenericModelNotExpiredManager(models.Manager):
         return active(super().get_queryset())
 
 class Author(object):
+    """An author of an XSAMS Source (in-memory)."""
     def __init__(self, Name, Address):
         self.Name = Name
         self.Address = Address
 
     def __str__(self):
+        """Human-readable summary of the row."""
         return self.Name
 
 # BibTeX entry type -> XSAMS 1.0 Source Category
@@ -160,14 +260,24 @@ BIBTEX_TO_XSAMS_CATEGORY = {
 }
 
 def _bare_doi(doi):
-    """A DOI without the resolver prefix (XSAMS wants the bare DOI), or None."""
+    """A DOI without the resolver prefix (XSAMS wants the bare DOI), or None.
+
+    ``https://doi.org/``, ``http://dx.doi.org/`` and ``doi:`` are removed.
+    """
     doi = (doi or "").strip()
     doi = re.sub(r"^(https?://(dx\.)?doi\.org/|doi:)", "", doi, flags=re.I)
     return doi or None
 
 
 class BibRef(object):
-    # simple dummy object to define a Method 
+    """An XSAMS Source, built from a bibliography entry (in-memory).
+
+    The attributes are those named in ``dictionaries.RETURNABLES``
+    (``Source*``); optional ones set to None are omitted from the output.
+    ``SourceID`` is the id of the :class:`Bibliography` row, written as
+    ``B<NodeID>-<id>`` by the generator.
+    """
+    # simple dummy object to define a Method
     def __init__(self, SourceID, Category, SourceName, Year, Authors, Title,
                  Volume=None, PageBegin=None, PageEnd=None, DOI=None, URI=None, ArticleNumber=None):
         self.SourceID = SourceID
@@ -184,10 +294,24 @@ class BibRef(object):
         self.URI = URI
         self.ArticleNumber = ArticleNumber
     def author_list(self):
+        """The names of the authors."""
         return [author.Name for author in self.Authors]
 
 class Method(object):
-    # simple dummy object to define a Method 
+    """An XSAMS Method (in-memory): how a result was computed.
+
+    Args:
+        mid: the id of the method; for states and normal modes, the id of
+            the task (written ``M<NodeID>-<id>``); for spectra,
+            ``spectrum-<key>``.
+        description: tuple ``(text, sources)`` as returned by
+            :meth:`Tasks.returnmethoddescriptionandbib`, ``sources`` a list
+            of :class:`BibRef`.
+        Sources: unused (kept for the callers).
+
+    The category is always ``theory``.
+    """
+    # simple dummy object to define a Method
     def __init__(self, mid, description, Sources):
         self.id = mid
         self.category = 'theory'
@@ -205,6 +329,16 @@ _QUOTED_STRINGS = re.compile(r"'([^'\\]*)'")
 
 
 def displacement_list(text):
+    """Parse the stored displacement vectors of a normal mode.
+
+    Args:
+        text: the ``eigenvectors`` column of :class:`TabulatedVibrations`,
+            the repr of a list of strings, ``"['-0.00', '0.02', ...]"``:
+            x, y, z of each atom in the order of the atoms of the geometry.
+
+    Returns:
+        list: the values as strings, 3 per atom.
+    """
     text = text.strip()
     if text.startswith("['") and text.endswith("']") and '"' not in text and "\\" not in text:
         return _QUOTED_STRINGS.findall(text)
@@ -212,6 +346,29 @@ def displacement_list(text):
 
 
 class NormalMode(object):
+    """One XSAMS NormalMode of a state (in-memory).
+
+    Args:
+        normalmode_id: the id of the :class:`TabulatedVibrations` row
+            (written ``V<NodeID>-<id>``).
+        frequency: harmonic wavenumber, cm-1, unscaled; exported as
+            ``HarmonicFrequency`` in MHz (x 29979.2458).
+        intensity: IR intensity, km/mol.
+        sym_type: symmetry label of the mode (pointGroupSymmetry), or "".
+        displacementvectors: the stored ``eigenvectors`` text
+            (:func:`displacement_list`), or empty.
+        electronicstate: id of the exported state.
+        elements: atom ids of the geometry (``a1``, ``a2``...), in order:
+            the refs of the displacement vectors.
+        Methods: id of the Method.
+        SourceRefs: list of bibliography ids.
+
+    The displacement vectors are exported as stored, with unit
+    "unitless" (``dictionaries.RETURNABLES``): as the code printed them
+    (no normalisation by qchitool), in the Cartesian frame of the stored
+    geometry of the state, which is the frame of the code (qchitool rotates
+    to the principal-axis frame only on its pages and exports).
+    """
     # plain in-memory container used to build the XSAMS output (like Method,
     # BibRef, ...): it is not a database table, so it is not a models.Model
     def __init__(self, normalmode_id, frequency, intensity, sym_type, displacementvectors, electronicstate, elements, Methods, SourceRefs): 
@@ -237,7 +394,8 @@ class NormalMode(object):
                 self.displacementvectorsz.append(self.displacementvectors[2 + index * 3 ])
         else:
             self.displacementvectors = None
-    def returnXML(self, elements, method, RefSource, NodeName): 
+    def returnXML(self, elements, method, RefSource, NodeName):
+        """Legacy hand-written XML of the mode; not used (the generator of NodeSoftware writes it)."""
 
         result = '<NormalMode id="V' + NodeName + "-" + str(self.normalmodeidtype) + '"'
         if self.pointgroupsymmetry:
@@ -266,6 +424,7 @@ class NormalMode(object):
         return result
         
 class MolecularChemicalSpecies():
+    """Legacy container of a structure and its normal modes; not used by the node."""
     def __init__(self, moleculestructure, MoleculeStructureMethod, MoleculeStructureSourceRef, normalmodes, NormalModesMethod, NormalModesSourceRef):
         #self.moleculestructure = moleculestructure.replace("<molecule>", '<cml xmlns="http://www.xml-cml.org/schema" xsi:schemaLocation="http://www.xml-cml.org/schema ../../schema.xsd" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">').replace("</molecule>", "</cml>")
         self.moleculestructure = moleculestructure
@@ -277,6 +436,7 @@ class MolecularChemicalSpecies():
         self.MoleculeStructureSourceRef = MoleculeStructureSourceRef
         
     def CML(self):
+        """The stored CML with the ``cml:`` prefix added (legacy)."""
         return self.moleculestructure.replace("<molecule>", "").replace("</molecule>", "").replace("atom ", "cml:atom ").replace("atomA", "cml:atomA").replace("bond", "cml:bond")
 
 CML_NS = 'http://www.xml-cml.org/schema'
@@ -307,9 +467,17 @@ def cml_arrays(geometry):
 
 
 class MoleculeStructure(object):
-    """In-memory container for one XSAMS MoleculeStructure: the geometry of
-    one electronic state (XSAMS allows one MoleculeStructure per state,
-    linked by electronicStateRef)."""
+    """In-memory container for one XSAMS MoleculeStructure.
+
+    The geometry of one electronic state (XSAMS allows one
+    MoleculeStructure per state, linked by electronicStateRef).
+
+    Args:
+        state_id: id of the exported state.
+        method: id of the Method (the task).
+        source_refs: list of bibliography ids.
+        geometry: the stored CML text (coordinates in angstrom).
+    """
     def __init__(self, state_id, method, source_refs, geometry):
         self.electronicStateRef = state_id
         self.methodRef = method
@@ -317,10 +485,12 @@ class MoleculeStructure(object):
         self.geometry = geometry
 
     def CML(self):
+        """The atomArray and bondArray of the geometry (:func:`cml_arrays`)."""
         return cml_arrays(self.geometry)
 
 
 class Reftype(models.Model):
+    """A kind of reference (table ``reftype``)."""
     type_id = models.AutoField(primary_key=True)
     description = models.CharField(max_length = 200,blank=True)
     time_stamp = models.DateTimeField(null=True, blank=True)
@@ -328,15 +498,18 @@ class Reftype(models.Model):
     class Meta:
         db_table = 'reftype'
     def __str__(self):
+        """Human-readable summary of the row."""
         if self.description:
             return self.description
         else:
             return "NO DESCRIPTION"
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
 
 class PublicationSeries(models.Model):
+    """A publication series (table ``publicationseries``)."""
     series_id = models.AutoField(primary_key=True)
     name = models.CharField(max_length = 200, blank=True)
     shortname = models.TextField(max_length = 200, blank=True)
@@ -345,6 +518,7 @@ class PublicationSeries(models.Model):
         db_table = 'publicationseries'
 
 class Authors(models.Model):
+    """An author of bibliography entries (table ``authors``)."""
     author_id = models.AutoField(primary_key=True)
     name = models.CharField(max_length = 200, blank=True)
     address = models.TextField(blank=True)
@@ -354,12 +528,15 @@ class Authors(models.Model):
     class Meta:
         db_table = 'authors'
     def __str__(self):
+        """Human-readable summary of the row."""
         return self.name
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
 
 class Editors(models.Model):
+    """An editor of bibliography entries (table ``editors``)."""
     editor_id = models.AutoField(primary_key=True)
     name = models.CharField(max_length = 45, blank=True)
     address = models.TextField(blank=True)
@@ -368,12 +545,15 @@ class Editors(models.Model):
     class Meta:
         db_table = 'editors'
     def __str__(self):
+        """Human-readable summary of the row."""
         return self.name
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
 
 class Publishers(models.Model):
+    """A publisher (table ``publishers``)."""
     publisher_id = models.AutoField(primary_key=True)
     name = models.CharField(max_length = 200, blank=True)
     address = models.TextField(blank=True)
@@ -382,10 +562,18 @@ class Publishers(models.Model):
     class Meta:
         db_table = 'publishers'
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
 
 class Bibliography(models.Model):
+    """A bibliographic reference (table ``bibliography``).
+
+    The ``bibtex`` field is the source of the XSAMS Source
+    (:meth:`bibtextoref`); the other columns fill in what the BibTeX lacks.
+    Entries are linked to the objects they describe through the
+    ``*Bibliographies`` link tables.
+    """
     bib_id = models.AutoField(primary_key=True)
     type = models.ForeignKey(Reftype, on_delete = models.CASCADE)
     series = models.ForeignKey(PublicationSeries, on_delete = models.CASCADE)
@@ -414,16 +602,18 @@ class Bibliography(models.Model):
     class Meta:
         db_table = 'bibliography'
     def authorlist(self):
+        """The authors, as ``"name; name; "``."""
         result = ""
         for a in self.authors.all():
             result += a.name + "; "
         return result
     def __str__(self):
+        """Human-readable summary of the row."""
         return self.title + self.authorlist()
     def XML(self):
-        """
-        This function replace the source ID with the database ID Bibliography record
-        and return the hard XML code by the function BibTeX2XML
+        """XSAMS Source of the entry as XML text, from ``BibTeX2XML`` (legacy, not used by the node).
+
+        The sourceID is replaced with ``B<NodeID>-<bib_id>``.
         """
         try: NODEID = dictionaries.RETURNABLES['NodeID']
         except: NODEID = 'PleaseFillTheNodeID'
@@ -433,6 +623,19 @@ class Bibliography(models.Model):
             result = re.sub(r, newidvalue,  BibTeX2XML( self.bibtex ))
             return str(result)
     def bibtextoref(self):
+        """Build the XSAMS Source of this entry from its BibTeX.
+
+        The BibTeX entry type is mapped onto the closed list of XSAMS 1.0
+        Source categories (:data:`BIBTEX_TO_XSAMS_CATEGORY`, default
+        ``report``); the source name is the first of journal, booktitle,
+        publisher, school, institution, organization, howpublished, note;
+        the editors replace missing authors; volume, pages, DOI and URI come
+        from the BibTeX, else from the columns of the row. A missing year
+        becomes ``"2222"``.
+
+        Returns:
+            BibRef or None: None if the entry has no BibTeX.
+        """
         if self.bibtex:
             from pybtex.database.input import bibtex
             parser = bibtex.Parser()
@@ -490,17 +693,21 @@ class Bibliography(models.Model):
                           DOI=tmp_doi, URI=tmp_uri, ArticleNumber=bib_fields.get("eid") or None)
 
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
     alive_objects = GenericModelNotExpiredManager()
 
 class BasisSets(models.Model):
+    """A basis set, by name (table ``basissets``)."""
     basisset_id = models.AutoField(primary_key=True)
     name = models.CharField(max_length = 45, blank=True, null=True,)
     description = models.TextField(blank=True, null=True,)
@@ -514,6 +721,7 @@ class BasisSets(models.Model):
     class Meta:
         db_table = 'basissets'
     def __str__(self):
+        """Human-readable summary of the row."""
         returnstring = ""
         if self.name:
             returnstring += self.name
@@ -525,6 +733,7 @@ class BasisSets(models.Model):
 
 
 class BasisSetsBibliographies(models.Model):
+    """Link between a basis set and its references."""
     id = models.AutoField(primary_key=True)
     basissets = models.ForeignKey('BasisSets', on_delete=models.DO_NOTHING)
     bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
@@ -532,6 +741,7 @@ class BasisSetsBibliographies(models.Model):
         db_table = 'basissets_bibliographies'
 
 class BibliographyAuthors(models.Model):
+    """Link between a bibliography entry and its authors."""
     id = models.AutoField(primary_key=True)
     authors = models.ForeignKey('Authors', on_delete=models.DO_NOTHING)
     bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
@@ -539,6 +749,7 @@ class BibliographyAuthors(models.Model):
         db_table = 'bibliography_authors'
 
 class BibliographyEditors(models.Model):
+    """Link between a bibliography entry and its editors."""
     id = models.AutoField(primary_key=True)
     bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
     editors = models.ForeignKey('Editors', on_delete=models.DO_NOTHING)
@@ -546,6 +757,7 @@ class BibliographyEditors(models.Model):
         db_table = 'bibliography_editors'
 
 class ChemistryCodes(models.Model):
+    """A quantum-chemistry code and its version (table ``chemistrycodes``)."""
     code_id = models.AutoField(primary_key=True)
     name = models.CharField(max_length=200, null=True, blank=True)
     version = models.CharField(max_length=45, null=True, blank=True)
@@ -560,12 +772,21 @@ class ChemistryCodes(models.Model):
     class Meta:
         db_table = 'chemistrycodes'
     def __str__(self):
+        """Human-readable summary of the row."""
         returnstring = ""
         if self.name:
             returnstring += self.name
         return self.name + " - " + self.version
 
 class Calculations(models.Model):
+    """One imported calculation: one output file of a code (table ``calculations``).
+
+    The ``input*``, ``output*`` and ``other_output_file`` fields refer to
+    the files of the calculation (see the data model page of the
+    documentation) and can be large: defer them (``repetitions.BIG_CALC_FIELDS``) when only
+    the code or the quality index is needed. ``qual_index`` (higher is
+    better) chooses among repetitions of the same result.
+    """
     calc_id = models.AutoField(primary_key=True)
     code = models.ForeignKey(ChemistryCodes, on_delete = models.CASCADE)
     input = models.TextField(blank=True, verbose_name="Input")
@@ -584,6 +805,7 @@ class Calculations(models.Model):
         db_table = 'calculations'
                 
     def __str__(self):
+        """Human-readable summary of the row."""
         stringreturn = ""
         if self.time_stamp:
             stringreturn += "Entry date: " + str(self.time_stamp) + "\n"
@@ -601,6 +823,7 @@ class Calculations(models.Model):
             return "No Data"
 
 class ChemistryCodesBibliographies(models.Model):
+    """Link between a code and its references."""
     id = models.AutoField(primary_key=True)
     chemistrycodes = models.ForeignKey('ChemistryCodes', on_delete=models.DO_NOTHING)
     bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
@@ -608,6 +831,7 @@ class ChemistryCodesBibliographies(models.Model):
         db_table = 'chemistrycodes_bibliographies'
 
 class DdResonances(models.Model):
+    """Darling-Dennison resonance of an anharmonic analysis (not exported by the node)."""
     dd_id = models.AutoField(primary_key=True)
     vibanalisysanarmonic = models.ForeignKey('VibrationalAnalysesAnarmonic', on_delete=models.DO_NOTHING)
     vib_id1 = models.ForeignKey('TabulatedVibrations', db_column='vib_id1', related_name='vib_id1', on_delete=models.DO_NOTHING)
@@ -617,6 +841,7 @@ class DdResonances(models.Model):
         db_table = 'ddresonances'
 
 class DipoleMoments(models.Model):
+    """Dipole moment of a state (not exported by the node)."""
     dip_id = models.AutoField(primary_key=True)
     state = models.ForeignKey('ElectronicStates', on_delete=models.DO_NOTHING)
     mu_x = models.FloatField()
@@ -633,19 +858,24 @@ class DipoleMoments(models.Model):
     class Meta:
         db_table = 'dipolemoments'
     def __str__(self):
+        """Human-readable summary of the row."""
         return "mu_x: " + str(self.mu_x) + " mu_y: " + str(self.mu_y) + " mu_z: " + str(self.mu_z)
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
     alive_objects = GenericModelNotExpiredManager() 
 
 class DipoleMomentsBibliographies(models.Model):
+    """Link between a dipole moment and its references."""
     id = models.AutoField(primary_key= True)
     dipolemoments = models.ForeignKey('DipoleMoments', on_delete=models.DO_NOTHING)
     bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
@@ -656,11 +886,14 @@ class DipoleMomentsBibliographies(models.Model):
     class Meta:
         db_table = 'dipolemoments_bibliographies'
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
@@ -706,6 +939,7 @@ class DipoleMomentsBibliographies(models.Model):
 
 
 class ElectronicStatesBibliographies(models.Model):
+    """Link between an electronic state and its references (versioned: time_stamp, time_exp)."""
     id = models.AutoField(primary_key= True)
     electronicstates = models.ForeignKey('ElectronicStates', on_delete=models.DO_NOTHING)
     bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
@@ -716,17 +950,21 @@ class ElectronicStatesBibliographies(models.Model):
     class Meta:
         db_table = 'electronicstates_bibliographies'
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
     alive_objects = GenericModelNotExpiredManager() 
 
 class ElectronicTransitions(models.Model):
+    """Electronic transition between two states (not exported by the node)."""
     transition_id = models.AutoField(primary_key=True)
     low_state = models.ForeignKey('ElectronicStates', related_name = 'low_state', on_delete=models.DO_NOTHING)
     up_state = models.ForeignKey('ElectronicStates', related_name = 'up_state', on_delete=models.DO_NOTHING)
@@ -747,17 +985,21 @@ class ElectronicTransitions(models.Model):
     class Meta:
         db_table = 'electronictransitions'
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
     alive_objects = GenericModelNotExpiredManager() 
 
 class ElectronicTransitionsBibliographies(models.Model):
+    """Link between an electronic transition and its references."""
     id = models.AutoField(primary_key= True)
     electronictransitions = models.ForeignKey('ElectronicTransitions', on_delete=models.DO_NOTHING)
     bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
@@ -768,18 +1010,22 @@ class ElectronicTransitionsBibliographies(models.Model):
     class Meta:
         db_table = 'electronictransitions_bibliographies'
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
     alive_objects = GenericModelNotExpiredManager()
 
 
-class Elements(models.Model): 
+class Elements(models.Model):
+    """A chemical element (table ``elements``); standard atomic weight in amu."""
     element_id = models.AutoField(primary_key=True)
     name = models.CharField(max_length = 200, blank=True)
     symbol = models.CharField(max_length = 45, blank=True)
@@ -791,11 +1037,14 @@ class Elements(models.Model):
     class Meta:
         db_table = 'elements'
     def __str__(self):
+        """Human-readable summary of the row."""
         return self.name + "(" + self.symbol + ", " + str(self.atomic_number) +  ", " + str(self.atomic_mass) + ")"
     def electron_number(self):
+        """The atomic number."""
         return self.atomic_number
 
 class Xcclasses(models.Model):
+    """A class of exchange-correlation functionals (table ``xcclasses``)."""
     xcclasses_id = models.AutoField(primary_key=True)
     name = models.CharField(max_length = 200, blank=True)
     description = models.TextField(blank=True)
@@ -808,6 +1057,7 @@ class Xcclasses(models.Model):
     class Meta:
         db_table = 'xcclasses'
     def __str__(self):
+        """Human-readable summary of the row."""
         if self.xcclasses_id:
             if self.name:
                 return "XC Class " + str(self.name)
@@ -817,6 +1067,7 @@ class Xcclasses(models.Model):
             return "XC Class 0"
 
 class XcclassesBibliographies(models.Model):
+    """Link between a class of functionals and its references."""
     id = models.AutoField(primary_key=True)
     xcclasses = models.ForeignKey(Xcclasses, on_delete = models.CASCADE)
     bibliography = models.ForeignKey(Bibliography, on_delete = models.CASCADE)
@@ -825,6 +1076,7 @@ class XcclassesBibliographies(models.Model):
         db_table = u'xcclasses_bibliographies'
 
 class Geometryclasses(models.Model):
+    """Geometry class (table ``geometryclasses``; not used by the node)."""
     geometryclass_id = models.AutoField(primary_key=True)
     geometry = models.TextField(blank=True, verbose_name = "Geometry (CML Format)")
     geometry_md5 = models.CharField(max_length = 45, blank=True)
@@ -832,11 +1084,13 @@ class Geometryclasses(models.Model):
     class Meta:
         db_table = 'geometryclasses'
     def __str__(self):
+        """Human-readable summary of the row."""
         if self.geometryclass_id:
             return "Geometry Class " + str(self.geometryclass_id)
         else:
             return "Geometry Class 0"
     def calculate_md5(self):
+        """Set geometry_md5 from the geometry without its first two lines (legacy, not used by the node)."""
         if self.geometry:
             m = md5()
             m.update(re.split("[\r\n]+", str(self.geometry), 2)[2])
@@ -846,6 +1100,7 @@ class Geometryclasses(models.Model):
         return self.geometry 
 
 class FermiResonances(models.Model):
+    """Fermi resonance of an anharmonic analysis (not exported by the node)."""
     fermi_id = models.AutoField(primary_key=True)
     vibanalisysanarmonic = models.ForeignKey('VibrationalAnalysesAnarmonic', on_delete=models.DO_NOTHING)
     vib_id1 = models.ForeignKey('TabulatedVibrations', db_column='vib_id1', related_name='vib_id3', on_delete=models.DO_NOTHING)
@@ -857,6 +1112,7 @@ class FermiResonances(models.Model):
 
 
 class IonisationEnergies(models.Model):
+    """Ionisation energy between two states (not exported by the node)."""
     ion_id = models.AutoField(primary_key=True)
     start_state = models.ForeignKey('ElectronicStates', related_name = 'start_state', on_delete=models.DO_NOTHING)
     ion_state = models.ForeignKey('ElectronicStates', related_name = 'ion_state', on_delete=models.DO_NOTHING)
@@ -873,6 +1129,7 @@ class IonisationEnergies(models.Model):
     class Meta:
         db_table = 'ionisationenergies'
     def __str__(self):
+        """Human-readable summary of the row."""
         result = ""
         if self.start_state.task.species.inchi:
             result += "from " + self.start_state.task.species.inchi
@@ -884,17 +1141,21 @@ class IonisationEnergies(models.Model):
             result += ", Energy " + str(self.energy)
         return result
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
     alive_objects = GenericModelNotExpiredManager()
 
 class IonisationEnergiesBibliographies(models.Model):
+    """Link between an ionisation energy and its references."""
     id = models.AutoField(primary_key= True)
     ionisationenergies = models.ForeignKey('IonisationEnergies', on_delete=models.DO_NOTHING)
     bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
@@ -905,23 +1166,28 @@ class IonisationEnergiesBibliographies(models.Model):
     class Meta:
         db_table = 'ionisationenergies_bibliographies'
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
     alive_objects = GenericModelNotExpiredManager() 
     
 class IonisationTypes(models.Model):
+    """Kind of ionisation energy (not exported by the node)."""
     iontype_id = models.AutoField(primary_key=True)
     description = models.TextField(blank=True)
     comments = models.TextField(blank=True)
     class Meta:
         db_table = 'ionisationtypes'
     def __str__(self):
+        """Human-readable summary of the row."""
         result = ""
         if self.description:
             result = "IonType: " + self.description
@@ -933,6 +1199,13 @@ class IonisationTypes(models.Model):
         return result
         
 class MolecularSpecies(models.Model):
+    """A molecular species: one per InChI, charge included (table ``molecularspecies``).
+
+    The root of every query of the node (``dictionaries.RESTRICTABLES`` are
+    lookups from here). ``name`` holds all the names, ``"Main; other; ...; "``;
+    ``inchi`` is stored without the ``InChI=`` prefix; ``formula`` is the
+    stoichiometric formula without the charge.
+    """
     species_id = models.AutoField(primary_key=True)
     name = models.TextField(blank=True, null=True)
     formula = models.CharField(max_length=100, blank=True, null=True, verbose_name = "Stoichiometryc Formula")
@@ -968,6 +1241,7 @@ class MolecularSpecies(models.Model):
         names = self.names()
         return names[0] if names else ''
     def __str__(self):
+        """Human-readable summary of the row."""
         return_string = ""
         if self.name:
             return_string += "name: " + self.name + "; "
@@ -981,28 +1255,35 @@ class MolecularSpecies(models.Model):
             return_string = "Inchi: " + self.inchi
         return return_string
     def atoms(self):
+        """The :class:`ElementSpecies` rows (one per atom) of the species."""
         result = list(self.elementspecies_set.all())
         return result
     def electrons_number(self):
+        """Atomic numbers of the atoms plus ``charge`` (not used by the node)."""
         electrons = 0
         for tmp_atom in self.atoms():
             electrons += tmp_atom.electron_number()
         electrons += self.charge
         return electrons
     def inchi_without_charge(self):
+        """The InChI without its charge layer (``/q``)."""
         if self.inchi:
             return self.inchi.split("/q")[0].strip()
         else:
             #Error
             return "Inchi undefined"
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     def molweight(self):
+        """Molecular weight, amu: sum of the standard atomic weights of the atoms."""
         weight = 0
         if self.species_id:
             elements_species = ElementSpecies.objects.filter(species = self).select_related("element").order_by("pk")
@@ -1010,6 +1291,11 @@ class MolecularSpecies(models.Model):
                 weight += float(e.element.standard_atomic_weight)
         return weight
     def OrdinaryStructuralFormula(self):
+        """The formula in LaTeX math, with the digits as subscripts.
+
+        The underscore is written as the escape ``\\u005F``: C10H8 gives
+        ``$C\\u005F{10}H\\u005F{8}$``; ``$NOFORMULA$`` without a formula.
+        """
         result = ""
         if self.formula:
             s = False
@@ -1038,6 +1324,7 @@ class MolecularSpecies(models.Model):
     alive_objects = GenericModelNotExpiredManager()
         
 class ElementSpecies(models.Model):
+    """One atom of a species: its element (table ``elementspecies``)."""
     elemspecies_id = models.AutoField(primary_key=True)
     element = models.ForeignKey('Elements', on_delete=models.DO_NOTHING)
     species = models.ForeignKey('MolecularSpecies', on_delete=models.DO_NOTHING)
@@ -1047,6 +1334,7 @@ class ElementSpecies(models.Model):
         db_table = 'elementspecies'
 
 class Polarisabilities(models.Model):
+    """Polarizability of a state (not exported by the node, which reads the cross-section tables, see spectra.py)."""
     pol_id = models.AutoField(primary_key=True)
     state = models.ForeignKey('ElectronicStates', on_delete=models.DO_NOTHING)
     task = models.ForeignKey('Tasks', on_delete=models.DO_NOTHING)
@@ -1063,17 +1351,21 @@ class Polarisabilities(models.Model):
     class Meta:
         db_table = 'polarisabilities'
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
     alive_objects = GenericModelNotExpiredManager()
 
 class PolarisabilitiesBibliographies(models.Model):
+    """Link between a polarizability and its references."""
     id = models.AutoField(primary_key= True)
     polarisabilities = models.ForeignKey('Polarisabilities', on_delete=models.DO_NOTHING)
     bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
@@ -1084,11 +1376,14 @@ class PolarisabilitiesBibliographies(models.Model):
     class Meta:
         db_table = 'polarisabilities_bibliographies'
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
@@ -1102,6 +1397,7 @@ class PolarisabilitiesBibliographies(models.Model):
 
 
 class RotationalConstantsBibliographies(models.Model):
+    """Link between rotational constants and their references."""
     id = models.AutoField(primary_key= True)
     rotationalconstants = models.ForeignKey('RotationalConstants', on_delete=models.DO_NOTHING)
     bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
@@ -1112,17 +1408,21 @@ class RotationalConstantsBibliographies(models.Model):
     class Meta:
         db_table = 'rotationalconstants_bibliographies'
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
     alive_objects = GenericModelNotExpiredManager() 
 
 class TabulatedChis(models.Model):
+    """Anharmonicity constant chi_ij of an anharmonic analysis (not exported by the node)."""
     chiid = models.AutoField(primary_key=True)
     vibanalisysanarmonic = models.ForeignKey('VibrationalAnalysesAnarmonic', on_delete=models.DO_NOTHING)
     vib_id1 = models.ForeignKey('TabulatedVibrations', db_column='vib_id1', related_name='vib_id6', on_delete=models.DO_NOTHING)
@@ -1132,6 +1432,7 @@ class TabulatedChis(models.Model):
         db_table = 'tabulatedchis'
 
 class TabulatedPolarisabilities(models.Model):
+    """Rows of a Polarisabilities entry, one per frequency (not exported by the node)."""
     poltable_id = models.AutoField(primary_key=True)
     pol = models.ForeignKey('Polarisabilities', on_delete=models.DO_NOTHING)
     frequency = models.FloatField()
@@ -1153,6 +1454,7 @@ class TabulatedPolarisabilities(models.Model):
 
         
 class TheoryLevels(models.Model):
+    """A level of theory (table ``theorylevels``)."""
     thlevel_id = models.AutoField(primary_key=True)
     name = models.CharField(max_length=45, blank=True)
     description = models.TextField(blank=True)
@@ -1167,6 +1469,7 @@ class TheoryLevels(models.Model):
         db_table = 'theorylevels'
 
     def __str__(self):
+        """Human-readable summary of the row."""
         returnstring = ""
         if self.name:
             returnstring += self.name
@@ -1180,6 +1483,11 @@ class TheoryLevels(models.Model):
     #    print "th_level_id:" + str(self.th_level_id) + "name:" + str(self.name) + "description:" + str(self.description) + "time_stamp:" + str(self.time_stamp) + "qual_index:"  + str(self.qual_index) + "comments:" + str(self.comments)
 
 class TasksClasses(models.Model):
+    """The kind of a task (table ``tasksclasses``).
+
+    The node relies on the names ``OPTIMIZE`` and ``FREQUENCIES`` to merge an optimization with its
+    frequency analysis and to tell optimized geometries from fixed ones.
+    """
     tasksclass_id = models.AutoField(primary_key=True)
     name = models.CharField(max_length=45)
     description = models.TextField(blank=True)
@@ -1194,6 +1502,7 @@ class TasksClasses(models.Model):
     unique = ['name']
     
     def __str__(self):
+        """Human-readable summary of the row."""
         stringreturn = ""
         if self.name:
             stringreturn += u"Task: " + str(self.name) + u""
@@ -1202,6 +1511,14 @@ class TasksClasses(models.Model):
         return stringreturn
 
 class Tasks(models.Model):
+    """One task of a calculation: a geometry optimization, a frequency analysis... (table ``tasks``).
+
+    A calculation (one output file) has one or more tasks, numbered in the
+    order of the output (``number``). Each task belongs to one species and
+    has its level of theory (:class:`TheoryLevelsTasks`), its geometry
+    (:class:`Geometries`), its electronic states and its publication
+    periods (:class:`TaskPublications`, the unit of the access model).
+    """
     task_id = models.AutoField(primary_key=True)
     #thleveltask = models.ForeignKey(TheoryLevelsTasks, on_delete = models.CASCADE)
     calc = models.ForeignKey(Calculations, on_delete = models.CASCADE)
@@ -1219,6 +1536,7 @@ class Tasks(models.Model):
     class Meta:
         db_table = 'tasks'
     def __str__(self):
+        """Human-readable summary of the row."""
         returnstring = ""
         if self.name:
             returnstring += self.name
@@ -1228,6 +1546,7 @@ class Tasks(models.Model):
             returnstring += " - " + self.description
         return returnstring
     def usedbasissets(self):
+        """The distinct basis sets used by the atoms of the task."""
         bs_list_id = []
         for bs in self.elementspeciesbasisset_set.all():
             if bs.basisset in bs_list_id:
@@ -1236,6 +1555,18 @@ class Tasks(models.Model):
                 bs_list_id.append(bs.basisset)
         return bs_list_id
     def returnmethoddescriptionandbib(self, window=None):
+        """Text and references of the Method of this task.
+
+        Args:
+            window: the :class:`TimeWindow` of the query; only bibliography
+                entries active in it are returned (default: now).
+
+        Returns:
+            tuple: ``(description, sources)``: lines naming the code and its
+            version, the level of theory, the exchange-correlation class and
+            the basis sets; a list of :class:`BibRef` of the code, theory
+            level, functional class and basis sets, without repetitions.
+        """
         # window: TimeWindow of the query; only bibliography entries
         # inserted by then are returned (default: now)
         methoddescription = ""
@@ -1276,6 +1607,12 @@ class Tasks(models.Model):
         return methoddescription, bibliographies
 
 class Geometries(models.Model):
+    """The geometry of a task, in CML (table ``geometries``; primary key: the task).
+
+    Coordinates in angstrom (attributes x3, y3, z3 of the atoms, ids ``a1``,
+    ``a2``...: the normal modes refer to them), in the frame in which the
+    code wrote them (not rotated at import).
+    """
     #geom_id = models.AutoField(primary_key=True)
     task = models.OneToOneField(Tasks, on_delete = models.CASCADE, primary_key=True)
     geometry = models.TextField(blank=True, verbose_name="Geometry (CML Format)")
@@ -1292,6 +1629,7 @@ class Geometries(models.Model):
     class Meta:
         db_table = 'geometries'
     def __str__(self):
+        """Human-readable summary of the row."""
         result = ""
         # the primary key of a geometry is its task
         electronicstates = ElectronicStates.alive_objects.filter(task = self.pk, is_minimum = True )
@@ -1310,17 +1648,20 @@ class Geometries(models.Model):
         return result
             
     def calculate_md5(self):
+        """Set geometry_md5 from the geometry without its first two lines (legacy, not used by the node)."""
         if self.geometry:
             m=md5()
             m.update(re.split("[\r\n]+", str(self.geometry), 2)[2])
             self.geometry_md5 = m.hexdigest()
     def returncmlstructure(self, SourceRefIDs = None):
+        """The stored CML, optionally preceded by SourceRef elements (legacy)."""
         #this function return the geometry stored in self.geometry (cml format)
         if SourceRefIDs:
             return makeSourceRefs(SourceRefIDs) + self.geometry 
         else:
             return self.geometry 
     def returnelementslist(self):
+        """The ids of the atoms of the CML (``a1``, ``a2``...), in order."""
         #this function return the list of elements
         result = []
         atoms = re.findall('id=".*" element', self.geometry)
@@ -1330,17 +1671,26 @@ class Geometries(models.Model):
             #result.append(s[3] + s[1].replace("a", None))
         return result
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
     alive_objects = GenericModelNotExpiredManager()
 
 class TheoryLevelsTasks(models.Model):
+    """The level of theory of a task (table ``theorylevels_tasks``; primary key: the task).
+
+    ``thlevel_option`` holds ``Key= value`` lines (``Ex+Corr``, ``Disp``,
+    ``BasisSets``, ``DensityBasis``...), read by
+    ``repetitions.level_options``.
+    """
     #thleveltask_id = models.AutoField(primary_key=True)
     task = models.OneToOneField(Tasks, on_delete = models.CASCADE, primary_key=True)
     name = models.CharField(max_length=100)
@@ -1364,11 +1714,13 @@ class TheoryLevelsTasks(models.Model):
     alive_objects = GenericModelNotExpiredManager()
     
     def chainexpire(self):
+        """Expire this row and its tasks (qchitool legacy; the node never writes)."""
         self.expire()
         for t in Tasks.alive_objects.filter(theorylevelstasks = self):
             t.chainexpire()
     
     def str_xc(self):
+        """``xc_description`` as ``key= value`` lines, if it is a dict literal; else as stored."""
         try:
             xceval = ast.literal_eval(self.xc_description)
         except:
@@ -1381,6 +1733,13 @@ class TheoryLevelsTasks(models.Model):
 
 
 class ElectronicStates(models.Model):
+    """An electronic state computed by a task (table ``electronicstates``).
+
+    ``total_energy`` is in hartree (exported in 1/cm, relative to the
+    dissociation limit, see :class:`ZeroPointMolecularStateClass`);
+    ``multiplicity`` is the spin multiplicity. The state id is the
+    MoleculeStateID of the output.
+    """
     state_id = models.AutoField(primary_key=True)
     task = models.ForeignKey(Tasks, on_delete = models.CASCADE)
     number = models.IntegerField()
@@ -1404,6 +1763,7 @@ class ElectronicStates(models.Model):
     class Meta:
         db_table = 'electronicstates'
     def __str__(self):
+        """Human-readable summary of the row."""
         returnstring = ""
         if self.total_energy:
             returnstring += "Total Energy: " + str(self.total_energy) + "; "
@@ -1411,8 +1771,10 @@ class ElectronicStates(models.Model):
             returnstring += "Multiplicity: " + str(self.multiplicity)
         return returnstring
     def countatoms(self):
+        """Legacy; not used by the node."""
         return self.species.atoms.count()
     def return_basissets_for_atoms(self):
+        """The :class:`ElementSpeciesBasisSet` rows of the task of the state."""
         #return a list of tuple (atom, basisset)
         result = []
         esset = self.task.elementspeciesbasisset_set.all()
@@ -1420,6 +1782,7 @@ class ElectronicStates(models.Model):
             result.append(es_bs)
         return result
     def equal_basis_set(self, basissets_for_atoms):
+        """Whether ``basissets_for_atoms`` has the same element/basis pairs, in order."""
         mybasissets_for_atoms = self.return_basissets_for_atoms()
         result = True
         if len(mybasissets_for_atoms) == len(basissets_for_atoms):
@@ -1431,17 +1794,21 @@ class ElectronicStates(models.Model):
             return False
         return result
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
     alive_objects = GenericModelNotExpiredManager()
     
 class RotationalConstants(models.Model):
+    """Rotational constants of a state (not exported by the node)."""
     rot_id = models.AutoField(primary_key=True)
     state = models.ForeignKey('ElectronicStates', on_delete=models.DO_NOTHING)
     a = models.FloatField(null=True, blank=True)
@@ -1467,17 +1834,21 @@ class RotationalConstants(models.Model):
     class Meta:
         db_table = 'rotationalconstants'
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
     alive_objects = GenericModelNotExpiredManager()
 
 class TheoryLevelsBibliographies(models.Model):
+    """Link between a level of theory and its references."""
     id = models.AutoField(primary_key=True)
     theorylevels = models.ForeignKey('TheoryLevels', on_delete=models.DO_NOTHING)
     bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
@@ -1485,6 +1856,7 @@ class TheoryLevelsBibliographies(models.Model):
         db_table = 'theorylevels_bibliographies'
 
 class VanDerWaals(models.Model):
+    """Van der Waals parameters (not exported by the node)."""
     vanderwaals_id = models.AutoField(primary_key=True)
     state_id_1 = models.ForeignKey('ElectronicStates', db_column='state_id_1', related_name='state_id_1', on_delete=models.DO_NOTHING)
     state_id_2 = models.ForeignKey('ElectronicStates', db_column='state_id_2', related_name='state_id_2', on_delete=models.DO_NOTHING)
@@ -1500,17 +1872,21 @@ class VanDerWaals(models.Model):
     class Meta:
         db_table = 'vanderwaals'
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
     alive_objects = GenericModelNotExpiredManager()
 
 class VanDerWallsBibliographies(models.Model):
+    """Link between van der Waals parameters and their references."""
     id = models.AutoField(primary_key= True)
     vanderwalls = models.ForeignKey('VanDerWaals', on_delete=models.DO_NOTHING)
     bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
@@ -1521,17 +1897,21 @@ class VanDerWallsBibliographies(models.Model):
     class Meta:
         db_table = 'vanderwalls_bibliographies'
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
     alive_objects = GenericModelNotExpiredManager() 
 
 class VibrationalAnalysesAnarmonic(models.Model):
+    """Anharmonic vibrational analysis of a state (not exported by the node)."""
     vibanalysesanarmonic_id = models.AutoField(primary_key=True)
     polymode = models.TextField(blank=True)
     state = models.ForeignKey('ElectronicStates', on_delete=models.DO_NOTHING)
@@ -1547,17 +1927,26 @@ class VibrationalAnalysesAnarmonic(models.Model):
     class Meta:
         db_table = 'vibrationalanalysesanarmonic'
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
     alive_objects = GenericModelNotExpiredManager()
            
 class VibrationalAnalysesHarmonic(models.Model):
+    """The harmonic vibrational analysis of a state (table ``vibrationalanalysesharmonic``).
+
+    Its modes are the :class:`TabulatedVibrations` rows; the node exports
+    those of the first active analysis of each state (in the order the
+    database returns them).
+    """
     vibrationalanalysesharmonic_id = models.AutoField(primary_key=True)
     state = models.ForeignKey(ElectronicStates, on_delete = models.CASCADE)
     bibliographies = models.ManyToManyField(Bibliography, 
@@ -1572,11 +1961,14 @@ class VibrationalAnalysesHarmonic(models.Model):
     class Meta:
         db_table = 'vibrationalanalysesharmonic'
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
@@ -1587,6 +1979,14 @@ class VibrationalAnalysesHarmonic(models.Model):
 
 
 class TabulatedVibrations(models.Model):
+    """One harmonic normal mode (table ``tabulatedvibrations``).
+
+    ``frequency`` is the harmonic wavenumber in cm-1, unscaled (imaginary
+    frequencies are negative); ``ir_intensity`` in km/mol; ``eigenvectors``
+    the Cartesian displacement vectors as printed by the code, in the frame
+    of the stored geometry, as text (see :func:`displacement_list`);
+    ``sym_type`` the symmetry label.
+    """
     vib_id = models.AutoField(primary_key=True) #Probably problem whit bigint
     vibrationalanalysesharmonic = models.ForeignKey('Vibrationalanalysesharmonic', on_delete=models.DO_NOTHING)
     sym_type = models.TextField(blank=True)
@@ -1603,6 +2003,7 @@ class TabulatedVibrations(models.Model):
     class Meta:
         db_table = 'tabulatedvibrations'
     def __str__(self):
+        """Human-readable summary of the row."""
         return_string = ""
         if self.sym_type:
             return_string += "sym_type: " + str(self.sym_type) + "; "
@@ -1623,6 +2024,7 @@ class TabulatedVibrations(models.Model):
 
 
 class VibrationalanalysesharmonicBibliographies(models.Model):
+    """Link between a harmonic vibrational analysis and its references (versioned)."""
     id = models.AutoField(primary_key=True)
     vibrationalanalysesarmonic = models.ForeignKey(VibrationalAnalysesHarmonic, on_delete = models.CASCADE)
     bibliography = models.ForeignKey(Bibliography, on_delete = models.CASCADE)
@@ -1634,11 +2036,14 @@ class VibrationalanalysesharmonicBibliographies(models.Model):
     class Meta:
         db_table = 'vibrationalanalysesharmonic_bibliographies' 
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
@@ -1646,6 +2051,7 @@ class VibrationalanalysesharmonicBibliographies(models.Model):
 
         
 class VibrationalAnalysesAnarmonicBibliographies(models.Model):
+    """Link between an anharmonic analysis and its references."""
     id = models.AutoField(primary_key= True)
     vibrationalanalysisanarmonic = models.ForeignKey('VibrationalAnalysesAnarmonic', on_delete=models.DO_NOTHING)
     bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
@@ -1656,17 +2062,21 @@ class VibrationalAnalysesAnarmonicBibliographies(models.Model):
     class Meta:
         db_table = 'vibrationalanalysesanarmonic_bibliographies'
     def now(self, force=False):
+        """Set time_stamp to now, if unset or if ``force`` (qchitool legacy; the node never writes)."""
         if force or not self.time_stamp:
             self.time_stamp = cf.datatimenow()
     def expire(self):
+        """Expire this row, saving an active copy (``commonfunctions.dataexpire``; qchitool legacy)."""
         return cf.dataexpire(self)
     def expired(self, timecheck = None):
+        """Whether the row had expired at ``timecheck`` (default: now)."""
         return cf.checkexpired(self, timecheck)
     expired.boolean = True
     objects = models.Manager() # The default manager.
     alive_objects = GenericModelNotExpiredManager()
 
 class ElementSpeciesBasisSet(models.Model):
+    """The basis set used for one atom in one task (table ``elementspecies_basisset``)."""
     elementspecies_basisset_id = models.AutoField(primary_key= True)
     basisset = models.ForeignKey('BasisSets', on_delete=models.DO_NOTHING)
     task = models.ForeignKey('Tasks', on_delete=models.DO_NOTHING)
@@ -1700,6 +2110,7 @@ class CrossSectionAnalyses(models.Model):
 
 
 class CrossSectionAnalysesBibliographies(models.Model):
+    """Link between a raw spectrum and its references."""
     id = models.AutoField(primary_key=True)
     crosssectionanalyses = models.ForeignKey(CrossSectionAnalyses, on_delete=models.DO_NOTHING)
     bibliography = models.ForeignKey(Bibliography, on_delete=models.DO_NOTHING)
@@ -1712,6 +2123,7 @@ class CrossSectionAnalysesBibliographies(models.Model):
 
 
 class TabulatedCrossSections(models.Model):
+    """One row of a raw spectrum: photon energy (eV), cross section (A^2), mean polarizability (A^3)."""
     cs_id = models.AutoField(primary_key=True)
     crosssectionanalyses = models.ForeignKey(CrossSectionAnalyses, on_delete=models.DO_NOTHING)
     number = models.IntegerField(null=True, blank=True)
@@ -1727,6 +2139,7 @@ class TabulatedCrossSections(models.Model):
 
 
 class TabulatedPolarizabilities(models.Model):
+    """The polarizability tensor (A^3, 18 components) of a row of a raw spectrum."""
     tp_id = models.AutoField(primary_key=True)
     tabulatedcrosssections = models.ForeignKey(TabulatedCrossSections, on_delete=models.DO_NOTHING)
     time_exp = models.DateTimeField(null=True, blank=True)
@@ -1759,6 +2172,7 @@ class JoinedCrossSectionAnalyses(models.Model):
 
 
 class JoinedCrossSections(models.Model):
+    """One row of a joined spectrum: energy (eV), cross section (A^2), polarizability (A^3), tensor."""
     jcs_id = models.AutoField(primary_key=True)
     joined = models.ForeignKey(JoinedCrossSectionAnalyses, on_delete=models.DO_NOTHING)
     number = models.IntegerField(null=True, blank=True)

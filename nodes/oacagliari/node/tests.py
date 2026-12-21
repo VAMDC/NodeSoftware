@@ -1,8 +1,8 @@
-"""
-This file demonstrates two different styles of tests (one doctest and one
-unittest). These will both pass when you run "manage.py test".
+"""Django test entry point of the node, as in the NodeSoftware example node.
 
-Replace these with more appropriate tests for your application.
+It only adds the generic tests of ``vamdctap``; the node has no tests of its
+own here: the checks of the node's answers (XSAMS validity, AsOfDate,
+repetitions, spectra) are not part of this repository yet.
 """
 
 import sys
@@ -19,10 +19,9 @@ from vamdctap import tests as vamdctests
 # add database-specific tests here. See example below. 
 
 class SimpleTest(TestCase):
+    """Placeholder test case from the example node."""
     def test_basic_addition(self):
-        """
-        Tests that 1 + 1 always equals 2.
-        """
+        """Placeholder test from the example node."""
         self.assertEqual(1 + 1, 2)
 
 
@@ -30,10 +29,7 @@ class SimpleTest(TestCase):
 # software tests to be run through the Django test runner.
 
 def suite():
-    """
-    This function is called automatically by the django test runner. 
-    This also runs the command tests defined in src/commands/default/tests.py.
-    """
+    """The test suite: the tests of this module and those of ``vamdctap``."""
     tsuite = unittest.TestSuite()
     tsuite.addTest(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__]))
     tsuite.addTest(unittest.defaultTestLoader.loadTestsFromModule(vamdctests))
