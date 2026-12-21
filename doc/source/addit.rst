@@ -22,6 +22,15 @@ behind a proxy) so there is a manual override. Simply set *DEPLOY_URL* in
 
 For a node behind a proxy, as in :ref:`deploy`, this setting is needed.
 
+Without *DEPLOY_URL*, the address is built from the scheme and host of the
+incoming request. Behind a proxy that terminates TLS, Django only sees https if
+the proxy sends ``X-Forwarded-Proto`` and you set ::
+
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+
+Only do that if your proxy always sets or strips this header, otherwise a client
+can fake it. *DEPLOY_URL* is simpler and always right.
+
 
 
 .. _fillingids:

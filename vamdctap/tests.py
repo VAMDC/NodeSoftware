@@ -382,6 +382,22 @@ class TestMainXSAMS(TestGen):
 # Bibtex perser test suite
 #
 
+class TestBaseURL(TestCase):
+    "views.getBaseURL: DEPLOY_URL wins, otherwise the request's own scheme and host"
+    def setUp(self):
+        from django.test import RequestFactory
+        self.rf = RequestFactory()
+    def test_scheme_from_request(self):
+        with self.settings(DEPLOY_URL=None):
+            req = self.rf.get('/node/tap/capabilities', HTTP_HOST='example.org')
+            self.assertEqual(views.getBaseURL(req), 'http://example.org/node/tap/')
+            req = self.rf.get('/node/tap/capabilities', HTTP_HOST='example.org', secure=True)
+            self.assertEqual(views.getBaseURL(req), 'https://example.org/node/tap/')
+    def test_deploy_url(self):
+        with self.settings(DEPLOY_URL='https://public.org/x/tap/'):
+            req = self.rf.get('/node/tap/capabilities', HTTP_HOST='internal:80')
+            self.assertEqual(views.getBaseURL(req), 'https://public.org/x/tap/')
+
 class TestBibTex(TestCase):
    def test_callBibTex2XML(self):
         from vamdctap import bibtextools

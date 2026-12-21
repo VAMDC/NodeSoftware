@@ -73,9 +73,24 @@ def tapServerError(request=None, status=500, errmsg=''):
     document = loader.get_template('tap/TAP-error-document.xml').render({"error_message_text" : text})
     return allowCORS(HttpResponse(document, status=status, content_type='text/xml'))
 
+_warnedBaseURL = False
+
 def getBaseURL(request):
-    return getattr(settings, 'DEPLOY_URL', None) or \
-        'http://' + request.get_host() + request.path.split('/tap',1)[0] + '/tap/'
+    deploy = getattr(settings, 'DEPLOY_URL', None)
+    if deploy:
+        return deploy
+    # request.scheme is only https behind a TLS-terminating proxy if
+    # SECURE_PROXY_SSL_HEADER is set; DEPLOY_URL is the reliable way.
+    url = '%s://%s%s/tap/' % (request.scheme, request.get_host(),
+                              request.path.split('/tap',1)[0])
+    global _warnedBaseURL
+    if not _warnedBaseURL and request.scheme == 'http' and \
+            request.get_host().split(':')[0] not in ('localhost', '127.0.0.1', '[::1]'):
+        _warnedBaseURL = True
+        log.warning('DEPLOY_URL is not set; advertising %s as this node\'s address. '
+                    'If clients reach the node via https or another host name, '
+                    'set DEPLOY_URL in settings.py.' % url)
+    return url
 
 def getFormatLastModified(lastmodified):
     return http_date(time.mktime(lastmodified.timetuple()))

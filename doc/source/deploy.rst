@@ -25,7 +25,9 @@ In your node's ``settings.py``:
 * ``DEPLOY_URL = 'https://your.server/yournode/tap/'``, i.e. the public
   address of your node. It appears in the XSAMS output and in the
   capabilities. Without it the node guesses the address from the request,
-  which goes wrong behind a proxy.
+  which goes wrong behind a proxy: the proxy talks plain http to the node,
+  so the node advertises ``http://`` (and possibly an internal host name)
+  even though clients use https. The node logs a warning when this happens.
 * ``ADMINS`` and ``EXAMPLE_QUERIES`` should be filled in, see :ref:`newnode`.
 
 If your database is a file (SQLite), the user that runs the node needs read

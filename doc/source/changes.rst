@@ -8,6 +8,23 @@ Changelog
     document before, since terms are used that are introduced later. It is meant
     for returning readers, especially the maintainers of VAMDC nodes.
 
+December 2026
+---------------------
+
+**Check the accessURL in your capabilities.** Without *DEPLOY_URL* the node
+used to advertise ``http://`` even when served over https, and behind some
+proxies an internal host name. Several nodes did. The address is now built with
+the request's actual scheme, and the node logs a warning when it falls back to
+plain http, but behind a proxy you should still set *DEPLOY_URL*, see
+:ref:`deployurl`.
+
+The capabilities, availability and tables endpoints and the TAP error documents
+now send ``Access-Control-Allow-Origin: *``, so browser-based clients such as
+the WebValidator (https://vamdc.github.io/WebValidator/) can read them.
+
+Repeated data types (e.g. *LineshapeParameter*, *FitParameter*) include their
+*Accuracy* again. Partition functions no longer fail under Python 3.
+
 November 2026
 ---------------------
 
