@@ -1,7 +1,7 @@
 # Running the OA Cagliari PAH node with Docker
 
 How we deploy this node (https://vamdc-pah.oa-cagliari.inaf.it/tap/, and its
-mirror https://vamdc-pah.ovgso.fr/tap/). Nothing here is needed to read the
+read-only mirror). Nothing here is needed to read the
 node code; it is meant for whoever wants to run the node, or another node,
 the same way. No credentials are in this directory: the files named
 `*.example*` are templates.
@@ -54,7 +54,7 @@ All that belongs to one installation is outside the image:
   |---|---|---|
   | `VAMDC_DEBUG` | `0` | Django `DEBUG` |
   | `VAMDC_QUERY_STORE` | `0` | `1`: notify the VAMDC Query Store of every answered data request (requests without User-Agent never are). Only on public servers, not on test copies |
-  | `VAMDC_MIRRORS` | empty | comma-separated base URLs of mirrors (e.g. `https://vamdc-pah.ovgso.fr/tap/`), added as `accessURL`s in the VOSI capabilities. On the primary node only |
+  | `VAMDC_MIRRORS` | empty | comma-separated base URLs of mirrors (e.g. `https://mirror.example.org/tap/`), added as `accessURL`s in the VOSI capabilities. On the primary node only |
   | `MARIADB_INNODB_BUFFER_POOL_SIZE` | MariaDB default (128M) | e.g. `2G` |
   | `IMAGE_TAG` | `latest` | tag of the images |
 

@@ -49,16 +49,14 @@ DATABASES = {
 
 ###############################################
 # Admin information
-# You NEED to set a valid email-adress here
-# since critical errors will be emailed there.
+# Who receives the error reports, and through which mail host: these belong
+# to one installation, so they are set in vamdcsecrets.py (ADMINS,
+# EMAIL_HOST, SERVER_EMAIL, DEFAULT_FROM_EMAIL), never here. Without ADMINS
+# no report is mailed; errors are still written to the node log.
 ###############################################
-EMAIL_HOST = "jansky.oa-cagliari.inaf.it"
-
-SERVER_EMAIL = "noreply@jansky.oa-cagliari.inaf.it"
-
-DEFAULT_FROM_EMAIL = "noreply@jansky.oa-cagliari.inaf.it"
-
-ADMINS = (('OACagliari VAMDC Node Administrator', 'webmaster@jansky.oa-cagliari.inaf.it'),)
+EMAIL_HOST = 'localhost'
+SERVER_EMAIL = DEFAULT_FROM_EMAIL = 'root@localhost'
+ADMINS = ()
 
 ###############################################
 # Logging
@@ -91,9 +89,9 @@ TEMPLATE_LOADERS = (
 )
 
 # Mirrors of the node: more accessURLs in the VOSI capabilities, from which
-# the VAMDC registry learns them. Set (comma-separated) only in the .env file
-# of the production server, VAMDC_MIRRORS=https://vamdc-pah.ovgso.fr/tap/ ;
-# the mirror itself declares none.
+# the VAMDC registry learns them. Set only on the primary server, in its .env
+# file (VAMDC_MIRRORS, comma-separated https://<mirror>/tap/ URLs) or as
+# MIRRORS in vamdcsecrets.py; a mirror itself declares none.
 MIRRORS = [u.strip() for u in os.environ.get('VAMDC_MIRRORS', '').split(',') if u.strip()]
 
 # Notify the VAMDC Query Store of every answered query, so that it can
