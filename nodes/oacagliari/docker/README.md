@@ -30,7 +30,9 @@ How the node image is built:
   `usage-stats.conf` (client address from the proxy, see below); `mod_wsgi`
   for Python 3.13; no `mod_http2` (see the proxy notes).
 - `nodes/oacagliari/settings.py` in the image is `settings_docker.py`, and
-  `django-vamdc.wsgi` is the WSGI entry point. Their comments name files of
+  `django-vamdc.wsgi` is the WSGI entry point. Both follow the NodeSoftware
+  conventions of this branch: the node directory is on `sys.path` and the
+  settings module is `settings`. Their comments name files of
   our stack (`qchitool-pah-dev-stack.yaml`, `secrets/...`): here these are
   `compose.example.yaml` and `vamdcsecrets.example.py`.
 

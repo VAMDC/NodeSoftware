@@ -9,12 +9,12 @@
 # master file may change with updates).
 
 import os
-from .settings_default import *
-from .vamdcsecrets import *
+from settings_default import *
+from vamdcsecrets import *
 # SECRET_KEY must come from vamdcsecrets.py (the file mounted by compose at
 # run time, secrets/wsgi/), not from settings_default.py, whose key is the
 # public default of NodeSoftware (and is inside the published image).
-from . import settings_default as _defaults
+import settings_default as _defaults
 if SECRET_KEY == _defaults.SECRET_KEY:
     from django.core.exceptions import ImproperlyConfigured
     raise ImproperlyConfigured('SECRET_KEY missing from vamdcsecrets.py')
@@ -150,4 +150,4 @@ SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 # Per-installation settings: the file mounted by compose at run time
 # (secrets/wsgi/vamdcsecrets_new.py) can override any setting above, e.g.
 # ADMINS and the e-mail settings for an independent copy.
-from .vamdcsecrets import *
+from vamdcsecrets import *
