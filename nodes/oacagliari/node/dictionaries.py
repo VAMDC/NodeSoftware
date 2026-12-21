@@ -64,7 +64,7 @@ RETURNABLES = {
 'MoleculeStructureSourceRef': "MoleculeStructure.MoleculeStructureSourceRef", #kkk electronic state
 
 #Normal Modes
-'MoleculeNormalModes': 'MolecularSpecies.NomalModes', #'Molecule.',
+'MoleculeNormalModes': 'MolecularSpecies.NormalModes', #'Molecule.',
 'MoleculeNormalModesMethod' : 'NormalMode.NormalModesMethod',
 'MoleculeNormalModesRef' : 'NormalMode.NormalModesSourceRef', #vibration analysis
 'MoleculeNormalModeElectronicState': 'NormalMode.electronicstate', #'Molecule.',

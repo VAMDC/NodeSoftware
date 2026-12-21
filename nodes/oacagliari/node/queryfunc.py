@@ -619,13 +619,6 @@ def select_repetitions(states, window, requested):
     return [s for s in states if s.pk in chosen]
 
 
-def builRef(id_ref):
-    """The XSAMS Source of a bibliography entry, by its id (not used by the node)."""
-    b = models.Bibliography.objects.get(pk = id_ref)
-    return b.bibtextoref()
-
-
-
 def name_q(name):
     """Q selecting the species with ``name`` among their names.
 

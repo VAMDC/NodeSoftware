@@ -41,16 +41,11 @@ from django.db.models import Q
 from django.utils import timezone
 from decimal import *
 from . import commonfunctions as cf
-from hashlib import md5
 import re
 
 from . import dictionaries
 
-from vamdctap.bibtextools import *
-from vamdctap.generators import makeSourceRefs
-import os
-if os.getenv('ENV_USER_TZ', None):
-    TIME_ZONE = os.getenv('ENV_USER_TZ') # changed to UTC
+from vamdctap.bibtextools import *  # StringIO
 
 class ZeroPointMolecularStateClass():
     """The dissociation limit of a species, exported as an extra MolecularState.
@@ -394,50 +389,7 @@ class NormalMode(object):
                 self.displacementvectorsz.append(self.displacementvectors[2 + index * 3 ])
         else:
             self.displacementvectors = None
-    def returnXML(self, elements, method, RefSource, NodeName):
-        """Legacy hand-written XML of the mode; not used (the generator of NodeSoftware writes it)."""
 
-        result = '<NormalMode id="V' + NodeName + "-" + str(self.normalmodeidtype) + '"'
-        if self.pointgroupsymmetry:
-            result += ' pointGroupSymmetry="' + self.pointgroupsymmetry + '"'
-        if method:
-            result += ' methodRef="M' + NodeName + "-" + str(method) + '"'
-        result += '>\n'
-        #result += returnXMLSource(RefSource, NodeName)
-        result += '<HarmonicFrequency>\n'
-        result += '<Value units="MHz">' + str(self.frequency * float('29979.2458')) + '</Value>\n'
-        #result += '<Accuracy>1</Accuracy>\n'
-        result += '</HarmonicFrequency>\n'
-        result += '<Intensity>\n'
-        result += '<Value units="km/mol">' + str(self.intensity) + '</Value>\n'
-        result += '</Intensity>\n'
-        if self.displacementvectors:
-            result += '<DisplacementVectors units="1/cm">\n'
-            for index in range(len(elements)): #XXX
-                result += '<Vector ref="' + elements[index] + '"'
-                result += ' x3="' + self.displacementvectors[0 + index * 3 ] + '"'
-                result += ' y3="' + self.displacementvectors[1 + index * 3 ] + '"'
-                result += ' z3="' + self.displacementvectors[2 + index * 3 ] + '"/>\n'
-            result += '</DisplacementVectors>\n'
-            
-        result +="</NormalMode>\n"
-        return result
-        
-class MolecularChemicalSpecies():
-    """Legacy container of a structure and its normal modes; not used by the node."""
-    def __init__(self, moleculestructure, MoleculeStructureMethod, MoleculeStructureSourceRef, normalmodes, NormalModesMethod, NormalModesSourceRef):
-        #self.moleculestructure = moleculestructure.replace("<molecule>", '<cml xmlns="http://www.xml-cml.org/schema" xsi:schemaLocation="http://www.xml-cml.org/schema ../../schema.xsd" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">').replace("</molecule>", "</cml>")
-        self.moleculestructure = moleculestructure
-        self.MoleculeStructureMethod = MoleculeStructureMethod
-        #self.normalmodes = returnXMLSource(NormalModesSourceRef, NodeName) + normalmodes
-        #self.normalmodes = normalmodes
-        #self.NormalModesMethod = NormalModesMethod
-        #self.NormalModesSourceRef = NormalModesSourceRef
-        self.MoleculeStructureSourceRef = MoleculeStructureSourceRef
-        
-    def CML(self):
-        """The stored CML with the ``cml:`` prefix added (legacy)."""
-        return self.moleculestructure.replace("<molecule>", "").replace("</molecule>", "").replace("atom ", "cml:atom ").replace("atomA", "cml:atomA").replace("bond", "cml:bond")
 
 CML_NS = 'http://www.xml-cml.org/schema'
 
@@ -610,18 +562,6 @@ class Bibliography(models.Model):
     def __str__(self):
         """Human-readable summary of the row."""
         return self.title + self.authorlist()
-    def XML(self):
-        """XSAMS Source of the entry as XML text, from ``BibTeX2XML`` (legacy, not used by the node).
-
-        The sourceID is replaced with ``B<NodeID>-<bib_id>``.
-        """
-        try: NODEID = dictionaries.RETURNABLES['NodeID']
-        except: NODEID = 'PleaseFillTheNodeID'
-        if self.bibtex:
-            r = r"sourceID=\"B"+ NODEID + r"-.*\""
-            newidvalue = 'sourceID="B'+ NODEID + "-" + str(self.bib_id) + '"'
-            result = re.sub(r, newidvalue,  BibTeX2XML( self.bibtex ))
-            return str(result)
     def bibtextoref(self):
         """Build the XSAMS Source of this entry from its BibTeX.
 
@@ -1089,15 +1029,7 @@ class Geometryclasses(models.Model):
             return "Geometry Class " + str(self.geometryclass_id)
         else:
             return "Geometry Class 0"
-    def calculate_md5(self):
-        """Set geometry_md5 from the geometry without its first two lines (legacy, not used by the node)."""
-        if self.geometry:
-            m = md5()
-            m.update(re.split("[\r\n]+", str(self.geometry), 2)[2])
-            self.geometry_md5 = m.hexdigest()
-    def returncmlstructure(self):
-        #this function return the geometry stored in self.geometry (cml format)
-        return self.geometry 
+
 
 class FermiResonances(models.Model):
     """Fermi resonance of an anharmonic analysis (not exported by the node)."""
@@ -1647,19 +1579,6 @@ class Geometries(models.Model):
                 result =  self.geometry[0:20] + "..."
         return result
             
-    def calculate_md5(self):
-        """Set geometry_md5 from the geometry without its first two lines (legacy, not used by the node)."""
-        if self.geometry:
-            m=md5()
-            m.update(re.split("[\r\n]+", str(self.geometry), 2)[2])
-            self.geometry_md5 = m.hexdigest()
-    def returncmlstructure(self, SourceRefIDs = None):
-        """The stored CML, optionally preceded by SourceRef elements (legacy)."""
-        #this function return the geometry stored in self.geometry (cml format)
-        if SourceRefIDs:
-            return makeSourceRefs(SourceRefIDs) + self.geometry 
-        else:
-            return self.geometry 
     def returnelementslist(self):
         """The ids of the atoms of the CML (``a1``, ``a2``...), in order."""
         #this function return the list of elements
