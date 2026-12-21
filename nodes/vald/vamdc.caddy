@@ -1,0 +1,32 @@
+# Caddy directives for the VALD VAMDC nodes, imported into the same site block
+# as the main site's vald.caddy (vald-www.git):
+#
+#     vald.astro.uu.se:443 {
+#             import /etc/caddy/vald.caddy
+#             import /opt/ValdNode/nodes/vald/vamdc.caddy
+#     }
+#
+# Both files end up in one site, so matcher names must not clash. The handles
+# here have path matchers and therefore win over vald.caddy's catch-all handle.
+# The sockets are those of vamdc-all.service and vamdc-obs.service. Reload with
+# `caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy`.
+
+@vamdc path /vamdc-all/* /vamdc-obs/*
+
+# XSAMS documents can be tens of MB and shrink about eightfold. Caddy's default
+# list of compressible types lacks application/x-xsams+xml, the VAMDC-TAP type.
+encode @vamdc gzip {
+        match {
+                header Content-Type application/x-xsams+xml*
+                header Content-Type text/xml*
+        }
+}
+
+handle /vamdc-all/* {
+        uri strip_prefix /vamdc-all
+        reverse_proxy unix//run/vamdc-all/vald_all.socket
+}
+handle /vamdc-obs/* {
+        uri strip_prefix /vamdc-obs
+        reverse_proxy unix//run/vamdc-obs/vald_obs.socket
+}

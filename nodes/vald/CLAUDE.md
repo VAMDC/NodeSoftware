@@ -3,6 +3,8 @@ settings.py is an untracked symlink, currently to settings_all.py. settings_all.
 select vald_all.sqlite (~60 GB, ~271M transitions) and vald_obs.sqlite (~11 GB, ~44M transitions).
 Deployed at https://vald.astro.uu.se/vamdc-all/tap/ and .../vamdc-obs/tap/ via vamdc-all.service and
 vamdc-obs.service (gunicorn, 4 sync workers, -t 300, DJANGO_SETTINGS_MODULE set in the unit).
+Caddy routes and compresses them by vamdc.caddy, imported into the vald.astro.uu.se site block
+next to vald-www's vald.caddy.
 
 The DBs must have sqlite_stat1 (run a full ANALYZE after every import, ~2 min obs, ~21 min all).
 Without it, SQLite picks the low-cardinality wave_method index over the wave range and a
