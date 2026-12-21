@@ -1,8 +1,9 @@
 """Django test entry point of the node, as in the NodeSoftware example node.
 
-It only adds the generic tests of ``vamdctap``; the node has no tests of its
-own here: the checks of the node's answers (XSAMS validity, AsOfDate,
-repetitions, spectra) are not part of this repository yet.
+It only adds the generic tests of ``vamdctap``. The checks of the node's
+answers need a database with data in it: they are in ``functional_tests/``
+(AsOfDate, private data, spectra, frame of the output), run on a copy of
+the database (see its README).
 """
 
 import sys
