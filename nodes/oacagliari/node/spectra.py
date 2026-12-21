@@ -32,6 +32,7 @@ stay in eV.
 import json
 
 from . import models
+from . import principal_frame
 
 MB_PER_A2 = 100.0
 BOHR_A = 0.529177210544            # as qchitool/tools/photoabsorption.py
@@ -96,6 +97,7 @@ class Spectrum(object):
         self.refs = []
         self.comment = ""
         self._rows = None
+        self._frame = False
         td = {}
         for line in ("" if self.joined else analysis.spectrum_settings or "").splitlines():
             if line.startswith(TD_RUNS_TAG):
@@ -165,6 +167,15 @@ class Spectrum(object):
                 "number", "energy", "avg_abs_coef", "re_alpha", "im_alpha", "time_exp"), "number")
             self._rows = sorted((r for r in rows.values() if r.energy is not None), key=lambda r: r.energy)
         return self._rows
+
+    def frame(self):
+        """Principal-axis frame of the geometry of the calculation (the
+        geometry of the state the spectrum was computed for), or None."""
+        if self._frame is False:
+            geometry = models.geometry_of(self.analysis.state.task, self.window)
+            self._frame = principal_frame.frame_of_cml(geometry.geometry) \
+                if geometry is not None and geometry.geometry else None
+        return self._frame
 
     def energies(self):
         """Photon energies of the cross section, eV, as text."""
@@ -282,7 +293,8 @@ class TensorPolarizability(Parameter):
     """
     name = "dynamic polarizability tensor"
     text = ("Complex dynamic electronic polarizability tensor alpha_ij, in atomic units (bohr^3), in the "
-            "Cartesian frame of the MoleculeStructure of the state the calculation belongs to. A row for each "
+            "principal-axis frame of the geometry of the calculation, as the MoleculeStructure: origin at the "
+            "centre of mass, x, y, z along the principal axes of inertia a, b, c (I_a <= I_b <= I_c). A row for each "
             "photon energy; RowRefs are the energies in eV, ColRefs the real (re_ij) and imaginary (im_ij) "
             "parts: i direction of the field, j direction of the induced dipole." + SIGN)
     columns = models.TENSOR_COMPONENTS
@@ -291,9 +303,23 @@ class TensorPolarizability(Parameter):
     def table(self):
         """Rows ``(energy, [18 components])``, as text, computed once."""
         if self._table is None:
-            self._table = [(number(e), [number(v, AU_PER_A3) for v in values])
+            frame = self.spectrum.frame()
+            self._table = [(number(e), [number(v, AU_PER_A3) for v in rotated(values, frame)])
                            for e, values in self.spectrum.tensors()]
         return self._table
+
+
+def rotated(values, frame):
+    """The 18 components (``models.TENSOR_COMPONENTS``) of a complex tensor
+    stored in the frame of the code, in the principal-axis frame (as they
+    are without the frame). Real and imaginary parts rotate separately."""
+    if frame is None:
+        return values
+    out = []
+    for part in (values[:9], values[9:]):
+        t = frame.tensor([part[0:3], part[3:6], part[6:9]])
+        out.extend(t[0] + t[1] + t[2])
+    return out
 
 
 def spectra_of(state_ids, window):

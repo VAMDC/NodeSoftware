@@ -78,7 +78,7 @@ RETURNABLES = {
 'MoleculeNormalModeDisplacementVectorY3' : 'NormalMode.displacementvectorsy',
 'MoleculeNormalModeDisplacementVectorZ3' : 'NormalMode.displacementvectorsz',
 'MoleculeNormalModeDisplacementVectorRef' : 'NormalMode.displacementvectorselementref',
-'MoleculeNormalModeDisplacementVectorsUnit' : 'unitless', # normalised Cartesian displacements
+'MoleculeNormalModeDisplacementVectorsUnit' : 'unitless', # Cartesian displacements normalised to 1, principal-axis frame (principal_frame.py)
 
 # Photoabsorption spectra (spectra.py): cross section as a process, polarizability
 # as parameters of the state

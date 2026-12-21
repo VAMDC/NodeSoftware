@@ -44,6 +44,7 @@ from . import commonfunctions as cf
 import re
 
 from . import dictionaries
+from . import principal_frame
 
 from vamdctap.bibtextools import *  # StringIO
 
@@ -357,16 +358,21 @@ class NormalMode(object):
             the refs of the displacement vectors.
         Methods: id of the Method.
         SourceRefs: list of bibliography ids.
+        frame: the :class:`~.node.principal_frame.Frame` of the geometry of
+            the state, or None.
 
-    The displacement vectors are exported as stored, with unit
-    "unitless" (``dictionaries.RETURNABLES``): as the code printed them
-    (no normalisation by qchitool), in the Cartesian frame of the stored
-    geometry of the state, which is the frame of the code (qchitool rotates
-    to the principal-axis frame only on its pages and exports).
+    The displacement vectors are exported in one convention, whatever the
+    code: dimensionless Cartesian displacements normalised to 1
+    (:func:`~.node.principal_frame.unit_vector`), in the principal-axis
+    frame of the geometry (the frame of the MoleculeStructure). The stored
+    ones are as the code printed them (Gaussian: Cartesian, normalised to 1;
+    NWChem: mass-weighted, sum of m x^2 equal to 1) in the frame of the code.
+    Without the frame, or when the vectors do not match the atoms of the
+    geometry, they stay in the frame of the code (normalised all the same).
     """
     # plain in-memory container used to build the XSAMS output (like Method,
     # BibRef, ...): it is not a database table, so it is not a models.Model
-    def __init__(self, normalmode_id, frequency, intensity, sym_type, displacementvectors, electronicstate, elements, Methods, SourceRefs): 
+    def __init__(self, normalmode_id, frequency, intensity, sym_type, displacementvectors, electronicstate, elements, Methods, SourceRefs, frame=None):
         #electronicStateRef 
         self.pointgroupsymmetry = sym_type
         self.normalmodeidtype = normalmode_id #NormalModeIDType, defining unique identifier for this mode, to be referenced
@@ -377,7 +383,10 @@ class NormalMode(object):
         self.NormalModesMethod = Methods
         self.NormalModesSourceRef = SourceRefs
         if displacementvectors: 
-            self.displacementvectors = displacement_list(displacementvectors)
+            values = principal_frame.unit_vector(displacement_list(displacementvectors))
+            if frame is not None and len(values) == 3 * len(frame.elements):
+                values = frame.displacements(values)
+            self.displacementvectors = [principal_frame.fixed(x) for x in values]
             self.displacementvectorsx = []
             self.displacementvectorsy = []
             self.displacementvectorsz = []
@@ -429,6 +438,10 @@ class MoleculeStructure(object):
         method: id of the Method (the task).
         source_refs: list of bibliography ids.
         geometry: the stored CML text (coordinates in angstrom).
+
+    The coordinates are exported in the principal-axis frame of the
+    geometry (:mod:`~.node.principal_frame`), not in the frame of the code
+    that computed it.
     """
     def __init__(self, state_id, method, source_refs, geometry):
         self.electronicStateRef = state_id
@@ -437,8 +450,10 @@ class MoleculeStructure(object):
         self.geometry = geometry
 
     def CML(self):
-        """The atomArray and bondArray of the geometry (:func:`cml_arrays`)."""
-        return cml_arrays(self.geometry)
+        """The atomArray and bondArray of the geometry (:func:`cml_arrays`),
+        in the principal-axis frame."""
+        frame = principal_frame.frame_of_cml(self.geometry)
+        return cml_arrays(frame.cml(self.geometry) if frame is not None else self.geometry)
 
 
 class Reftype(models.Model):
@@ -1862,9 +1877,11 @@ class VibrationalAnalysesAnarmonic(models.Model):
 class VibrationalAnalysesHarmonic(models.Model):
     """The harmonic vibrational analysis of a state (table ``vibrationalanalysesharmonic``).
 
-    Its modes are the :class:`TabulatedVibrations` rows; the node exports
-    those of the first active analysis of each state (in the order the
-    database returns them).
+    Its modes are the :class:`TabulatedVibrations` rows. A state can have
+    more than one: the node exports the active one with the highest
+    ``qual_index``, then the most recent (``queryfunc``). The quality index
+    is never changed in place: a new value means expiring the analysis and
+    importing it again, so that AsOfDate keeps giving the old answers.
     """
     vibrationalanalysesharmonic_id = models.AutoField(primary_key=True)
     state = models.ForeignKey(ElectronicStates, on_delete = models.CASCADE)

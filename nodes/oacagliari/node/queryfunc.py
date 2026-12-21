@@ -35,9 +35,10 @@ from . import dictionaries
 from . import models # this imports models.py from the same directory as this file
 from . import repetitions  # same file as qchitool/tools/repetitions.py
 from . import spectra
+from . import principal_frame  # frame of the output, as qchitool/tools/eckart.py
 from . import radtrans
 #from SOAPpy.wstools.WSDLTools import Element
-from django.db.models import Q, Exists, OuterRef, Prefetch
+from django.db.models import F, Q, Exists, OuterRef, Prefetch
 
 
 def LOG(s):
@@ -937,9 +938,15 @@ def setupResults(sql, limit=1000):
                     structures.append(models.MoleculeStructure(
                         state.state_id, state.energymethod, state.StateEnergySourceRef, state.geom.geometry))
                     elementlist = state.geom.returnelementslist()
+                    frame = principal_frame.frame_of_cml(state.geom.geometry)
                 else:
                     elementlist = []
-                vibration_analyses_armonic = models.active(state.vibrationalanalysesharmonic_set.all(), w)
+                    frame = None
+                # a state can have more than one harmonic analysis: the node
+                # exports the best one, by quality index (then the most recent)
+                vibration_analyses_armonic = list(models.active(state.vibrationalanalysesharmonic_set.all(), w)
+                                                  .order_by(F('qual_index').desc(nulls_last=True),
+                                                            '-time_stamp', '-pk')[:1])
                 if not elementlist:
                     # normal modes refer to the atoms of the geometry
                     vibration_analyses_armonic = []
@@ -971,7 +978,7 @@ def setupResults(sql, limit=1000):
                         transitions.extend(new)
                         nfundamentals += len(new)
                     for tab in modes:
-                        normalmode = models.NormalMode(tab.pk, tab.frequency, tab.ir_intensity, tab.sym_type, tab.eigenvectors, state.state_id, elementlist, nmMethod, NormalModeSourceRef)
+                        normalmode = models.NormalMode(tab.pk, tab.frequency, tab.ir_intensity, tab.sym_type, tab.eigenvectors, state.state_id, elementlist, nmMethod, NormalModeSourceRef, frame)
                         normalmodelist.append(normalmode)
                         if normalmode.displacementvectors:
                             mode_atoms += len(elementlist)
