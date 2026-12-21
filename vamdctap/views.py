@@ -56,17 +56,22 @@ REQUESTABLES = [req.lower() for req in [\
  'States'] ]
 
 
+def allowCORS(response):
+    """ Browser clients (portals, validators) can only read responses with this header """
+    response['Access-Control-Allow-Origin'] = '*'
+    return response
+
 # This turns a 404 "not found" error into a TAP error-document
 def tapNotFoundError(request, exception):
     text = 'Resource not found: %s'%request.path;
     document = loader.get_template('tap/TAP-error-document.xml').render({"error_message_text" : text})
-    return HttpResponse(document, status=404, content_type='text/xml');
+    return allowCORS(HttpResponse(document, status=404, content_type='text/xml'))
 
 # This turns a 500 "internal server error" into a TAP error-document
 def tapServerError(request=None, status=500, errmsg=''):
     text = 'Error in TAP service: %s'%errmsg
     document = loader.get_template('tap/TAP-error-document.xml').render({"error_message_text" : text})
-    return HttpResponse(document, status=status, content_type='text/xml');
+    return allowCORS(HttpResponse(document, status=status, content_type='text/xml'))
 
 def getBaseURL(request):
     return getattr(settings, 'DEPLOY_URL', None) or \
@@ -302,9 +307,7 @@ def sync(request):
 
     if not querysets:
         log.info('setupResults() gave something empty. Returning 204.')
-        response=HttpResponse('', status=204)
-        response['Access-Control-Allow-Origin'] = '*'
-        return response
+        return allowCORS(HttpResponse('', status=204))
 
     log.debug('Requestables: %s'%tap.requestables)
 
@@ -362,7 +365,7 @@ def capabilities(request):
                                  "MIRRORS" : settings.MIRRORS,
                                  "APPS" : settings.VAMDC_APPS,
                                  }
-    return render(request, template_name='tap/capabilities.xml', context=c, content_type='text/xml')
+    return allowCORS(render(request, template_name='tap/capabilities.xml', context=c, content_type='text/xml'))
 
 
 from django.db import connection
@@ -377,9 +380,9 @@ def dbConnected():
 def availability(request):
     (status, message) = dbConnected()
     c={"accessURL" : getBaseURL(request), 'ok' : status, 'message' : message}
-    return render(request, template_name='tap/availability.xml', context=c, content_type='text/xml')
+    return allowCORS(render(request, template_name='tap/availability.xml', context=c, content_type='text/xml'))
 
 def tables(request):
     c={"column_names_list" : DICTS.RETURNABLES.keys(), 'baseURL' : getBaseURL(request)}
-    return render(request, template_name='tap/VOSI-tables.xml', context=c, content_type='text/xml')
+    return allowCORS(render(request, template_name='tap/VOSI-tables.xml', context=c, content_type='text/xml'))
 
