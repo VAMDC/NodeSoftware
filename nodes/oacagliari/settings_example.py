@@ -31,7 +31,12 @@ EXAMPLE_QUERIES = ["select * where ((MoleculeStoichiometricFormula = 'C10H8'))",
 
 # Version of the node data/output (VOSI capabilities). The Query Store needs
 # it changed at every change of the data or of their XSAMS form.
-NODEVERSION = 9
+# 10: 2026-12-21, geometries, normal modes and polarizability tensors in the
+#    principal-axis frame of the molecule, displacement vectors normalised
+#    to 1 whatever the code; normal modes with methodRef and SourceRefs; the
+#    best harmonic analysis of a state, all with MoleculeStateID, the ones
+#    named with MethodID = 'harmonic<id>'.
+NODEVERSION = 10
 
 # Author of the self-reference Source of every document.
 SELF_SOURCE_AUTHOR = 'OA Cagliari PAH database, INAF - Osservatorio Astronomico di Cagliari'

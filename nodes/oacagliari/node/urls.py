@@ -1,3 +1,4 @@
+"""Extra URLs of the node: none (placeholder kept from the NodeSoftware example node)."""
 # Optional:
 # Use this file to connect views from views.py in the same
 # directory to their URLs.

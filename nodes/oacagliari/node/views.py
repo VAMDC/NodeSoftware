@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+"""Extra views of the node: none (placeholder kept from the NodeSoftware example node)."""
 
 # This is where you would add additional functionality to your node, 
 # bound to certain URLs in urls.py

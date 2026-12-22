@@ -49,16 +49,21 @@ DATABASES = {
 
 ###############################################
 # Admin information
-# You NEED to set a valid email-adress here
-# since critical errors will be emailed there.
+# Who receives the error reports, and through which mail host: these belong
+# to one installation, so the values here are placeholders. They are
+# overridden by vamdcsecrets.py (imported at the end: ADMINS, and the mail
+# server if wanted) and, with the highest priority, by the environment
+# variables VAMDC_EMAIL_HOST, VAMDC_EMAIL_PORT, VAMDC_EMAIL_USE_TLS (1 or 0)
+# and VAMDC_EMAIL_FROM (sender of the reports, SERVER_EMAIL and
+# DEFAULT_FROM_EMAIL), when set and not empty (compose passes them from the
+# .env file; see the end of this file). Without ADMINS no report is mailed;
+# errors are still written to the node log.
 ###############################################
-EMAIL_HOST = "jansky.oa-cagliari.inaf.it"
-
-SERVER_EMAIL = "noreply@jansky.oa-cagliari.inaf.it"
-
-DEFAULT_FROM_EMAIL = "noreply@jansky.oa-cagliari.inaf.it"
-
-ADMINS = (('OACagliari VAMDC Node Administrator', 'webmaster@jansky.oa-cagliari.inaf.it'),)
+EMAIL_HOST = 'localhost'
+EMAIL_PORT = 25
+EMAIL_USE_TLS = False
+SERVER_EMAIL = DEFAULT_FROM_EMAIL = 'root@localhost'
+ADMINS = ()
 
 ###############################################
 # Logging
@@ -91,9 +96,9 @@ TEMPLATE_LOADERS = (
 )
 
 # Mirrors of the node: more accessURLs in the VOSI capabilities, from which
-# the VAMDC registry learns them. Set (comma-separated) only in the .env file
-# of the production server, VAMDC_MIRRORS=https://vamdc-pah.ovgso.fr/tap/ ;
-# the mirror itself declares none.
+# the VAMDC registry learns them. Set only on the primary server, in its .env
+# file (VAMDC_MIRRORS, comma-separated https://<mirror>/tap/ URLs) or as
+# MIRRORS in vamdcsecrets.py; a mirror itself declares none.
 MIRRORS = [u.strip() for u in os.environ.get('VAMDC_MIRRORS', '').split(',') if u.strip()]
 
 # Notify the VAMDC Query Store of every answered query, so that it can
@@ -161,3 +166,17 @@ SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 # (secrets/wsgi/vamdcsecrets_new.py) can override any setting above, e.g.
 # ADMINS and the e-mail settings for an independent copy.
 from vamdcsecrets import *
+
+# Environment variables have the last word, over vamdcsecrets.py: the mail
+# server (placeholders under "Admin information"). A variable unset or empty
+# changes nothing.
+def _environ(name):
+    return os.environ.get(name, '').strip() or None
+if _environ('VAMDC_EMAIL_HOST'):
+    EMAIL_HOST = _environ('VAMDC_EMAIL_HOST')
+if _environ('VAMDC_EMAIL_PORT'):
+    EMAIL_PORT = int(_environ('VAMDC_EMAIL_PORT'))
+if _environ('VAMDC_EMAIL_USE_TLS'):
+    EMAIL_USE_TLS = _environ('VAMDC_EMAIL_USE_TLS') == '1'
+if _environ('VAMDC_EMAIL_FROM'):
+    SERVER_EMAIL = DEFAULT_FROM_EMAIL = _environ('VAMDC_EMAIL_FROM')

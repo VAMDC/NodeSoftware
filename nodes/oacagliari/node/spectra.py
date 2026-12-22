@@ -22,13 +22,20 @@ qchitool); among the raw ones, without CAP first, then the same.
 Only public data: a joined spectrum is returned only if both its calculations
 are public, and spectra that are not public are not mentioned in the comments
 either.
+
+Units. The database stores photon energies in eV, the orientation-averaged
+cross section in square angstrom and the polarizability in cubic angstrom;
+the output gives the cross section in Mb (1 A^2 = 100 Mb, :data:`MB_PER_A2`)
+and the polarizability in atomic units (bohr^3, :data:`AU_PER_A3`). Energies
+stay in eV.
 """
 import json
 
 from . import models
+from . import principal_frame
 
 MB_PER_A2 = 100.0
-BOHR_A = 0.529177210544            # as qchitool/tools/photoabsorption.py
+BOHR_A = 0.529177210903            # CODATA 2018, as qchitool/tools/constants.py
 AU_PER_A3 = 1.0 / BOHR_A ** 3
 TD_RUNS_TAG = "TD runs: "          # qchitool/parser/octopus/tdruns.py
 # checked on the stored data: sigma = (4 pi omega / c) Im(alpha)
@@ -40,13 +47,42 @@ MB_PER_TENSOR = 0.6                # the complex tensors of a spectrum (measured
 
 
 def number(value, factor=1.0):
-    """Text of a number for an XSAMS list (8 significant digits)."""
+    """Text of a number for an XSAMS list.
+
+    Args:
+        value: the stored value.
+        factor: unit conversion factor applied first.
+
+    Returns:
+        str: ``value * factor`` with 8 significant digits.
+    """
     return "%.8g" % (value * factor)
 
 
 class Spectrum(object):
-    """One spectrum: the RadCros object of the generator. The tables are read
-    from the database only when they are written (not for a HEAD request)."""
+    """One spectrum: the ``RadCros`` object of the generator.
+
+    The tables are read from the database only when they are written (not
+    for a HEAD request).
+
+    Args:
+        analysis: a :class:`~.node.models.CrossSectionAnalyses` ("raw"
+            spectrum of one set of propagations) or a
+            :class:`~.node.models.JoinedCrossSectionAnalyses`.
+        window: the :class:`~.node.models.TimeWindow` of the query.
+
+    Attributes:
+        key (str): ``raw<pk>`` or ``joined<pk>``; also the ``id`` and, with
+            the prefix ``spectrum-``, the id of its Method.
+        own_state_id: the stored state the spectrum was computed for.
+        state_id: the exported state it is given for (set by :func:`attach`;
+            another repetition of the same result if the own state is not
+            exported).
+        cap (bool): the propagations used a complex absorbing potential.
+        kind (str): "joined spectrum" or a description of the run set.
+        comment (str), recommended (bool), tensor (bool): set by
+            :func:`attach`.
+    """
 
     def __init__(self, analysis, window):
         self.analysis = analysis
@@ -61,6 +97,7 @@ class Spectrum(object):
         self.refs = []
         self.comment = ""
         self._rows = None
+        self._frame = False
         td = {}
         for line in ("" if self.joined else analysis.spectrum_settings or "").splitlines():
             if line.startswith(TD_RUNS_TAG):
@@ -85,6 +122,7 @@ class Spectrum(object):
                 -(a.time_stamp.timestamp() if a.time_stamp else 0), -a.pk)
 
     def label(self):
+        """Short name of the spectrum for the comments."""
         return "%s %s (MoleculeStateID %d)" % (self.kind, self.key, self.own_state_id)
 
     def raw_analysis(self):
@@ -123,26 +161,47 @@ class Spectrum(object):
         return rows
 
     def rows(self):
+        """Rows of the table active in the window, sorted by energy (read once)."""
         if self._rows is None:
             rows = self._in_window(self._query().only(
                 "number", "energy", "avg_abs_coef", "re_alpha", "im_alpha", "time_exp"), "number")
             self._rows = sorted((r for r in rows.values() if r.energy is not None), key=lambda r: r.energy)
         return self._rows
 
+    def frame(self):
+        """Principal-axis frame of the geometry of the calculation (the
+        geometry of the state the spectrum was computed for), or None."""
+        if self._frame is False:
+            geometry = models.geometry_of(self.analysis.state.task, self.window)
+            self._frame = principal_frame.frame_of_cml(geometry.geometry) \
+                if geometry is not None and geometry.geometry else None
+        return self._frame
+
     def energies(self):
+        """Photon energies of the cross section, eV, as text."""
         return [number(r.energy) for r in self._sigma_rows()]
 
     def sigma(self):
+        """Orientation-averaged photoabsorption cross section, Mb, as text."""
         return [number(r.avg_abs_coef, MB_PER_A2) for r in self._sigma_rows()]
 
     def _sigma_rows(self):
+        """Rows that have a cross section."""
         return [r for r in self.rows() if r.avg_abs_coef is not None]
 
     def alpha_rows(self):
+        """Rows that have both parts of the mean polarizability (A^3)."""
         return [r for r in self.rows() if r.re_alpha is not None and r.im_alpha is not None]
 
     def tensors(self):
-        """[(energy, the 18 components), ...]"""
+        """The complex polarizability tensors, one per photon energy.
+
+        Returns:
+            list: ``(energy, components)`` sorted by energy (eV), with the 18
+            components in the order of ``models.TENSOR_COMPONENTS``
+            (``re_xx`` ... ``im_zz``), in A^3 as stored; rows with a missing
+            component are left out.
+        """
         c = models.TENSOR_COMPONENTS
         if self.joined:
             rows = self._in_window(self._query().only("number", "energy", "time_exp", *c), "number")
@@ -156,7 +215,12 @@ class Spectrum(object):
 
 
 class Parameter(object):
-    """A Parameters element of a state, from a spectrum."""
+    """A Parameters element of a state, from a spectrum.
+
+    Base class of the three kinds of polarizability exported as parameters
+    of the state; the methods are those named in ``dictionaries.RETURNABLES``
+    (``MoleculeStateParameter*``).
+    """
     columns = []
 
     def __init__(self, spectrum):
@@ -166,38 +230,48 @@ class Parameter(object):
 
     @property
     def comment(self):
+        """The description of the parameter and the spectrum it comes from."""
         return self.text + " From the %s %s%s." % (
             self.spectrum.kind, self.spectrum.key, " (recommended)" if self.spectrum.recommended else "")
 
     def value(self):
+        """Scalar value (ValueData), or None for a matrix."""
         return None
 
     def table(self):
+        """List of ``(row label, values)``; empty for a scalar."""
         return []
 
     def matrix(self):
+        """All the values of the table, row by row."""
         return [v for _, values in self.table() for v in values]
 
     def rows(self):
+        """Row labels of the matrix: the photon energies, eV."""
         return [e for e, _ in self.table()]
 
     def nrows(self):
+        """Number of rows of the matrix."""
         return len(self.table())
 
     def ncols(self):
+        """Number of columns of the matrix."""
         return len(self.columns)
 
 
 class StaticPolarizability(Parameter):
+    """Static mean polarizability Tr(alpha)/3, bohr^3, from the zero-energy row."""
     name = "static polarizability, average over the orientations"
     text = "Static (zero frequency) electronic polarizability Tr(alpha)/3, in atomic units (bohr^3)."
 
     def value(self):
+        """The real part at zero photon energy, bohr^3, or None if there is no such row."""
         rows = self.spectrum.alpha_rows()
         return number(rows[0].re_alpha, AU_PER_A3) if rows and rows[0].energy == 0 else None
 
 
 class MeanPolarizability(Parameter):
+    """Complex dynamic mean polarizability Tr(alpha)/3, bohr^3: a row per photon energy."""
     name = "dynamic polarizability, average over the orientations"
     text = ("Complex dynamic electronic polarizability Tr(alpha)/3, in atomic units (bohr^3). A row for each "
             "photon energy; RowRefs are the energies in eV, ColRefs the real and the imaginary part." + SIGN)
@@ -205,6 +279,7 @@ class MeanPolarizability(Parameter):
     _table = None
 
     def table(self):
+        """Rows ``(energy, (re, im))``, as text, computed once."""
         if self._table is None:
             self._table = [(number(r.energy), (number(r.re_alpha, AU_PER_A3), number(r.im_alpha, AU_PER_A3)))
                            for r in self.spectrum.alpha_rows()]
@@ -212,23 +287,52 @@ class MeanPolarizability(Parameter):
 
 
 class TensorPolarizability(Parameter):
+    """Complex dynamic polarizability tensor, bohr^3: 18 columns per photon energy.
+
+    Exported only for the states named in the query with MoleculeStateID.
+    """
     name = "dynamic polarizability tensor"
     text = ("Complex dynamic electronic polarizability tensor alpha_ij, in atomic units (bohr^3), in the "
-            "Cartesian frame of the MoleculeStructure of the state the calculation belongs to. A row for each "
+            "principal-axis frame of the geometry of the calculation, as the MoleculeStructure: origin at the "
+            "centre of mass, x, y, z along the principal axes of inertia a, b, c (I_a <= I_b <= I_c). A row for each "
             "photon energy; RowRefs are the energies in eV, ColRefs the real (re_ij) and imaginary (im_ij) "
             "parts: i direction of the field, j direction of the induced dipole." + SIGN)
     columns = models.TENSOR_COMPONENTS
     _table = None
 
     def table(self):
+        """Rows ``(energy, [18 components])``, as text, computed once."""
         if self._table is None:
-            self._table = [(number(e), [number(v, AU_PER_A3) for v in values])
+            frame = self.spectrum.frame()
+            self._table = [(number(e), [number(v, AU_PER_A3) for v in rotated(values, frame)])
                            for e, values in self.spectrum.tensors()]
         return self._table
 
 
+def rotated(values, frame):
+    """The 18 components (``models.TENSOR_COMPONENTS``) of a complex tensor
+    stored in the frame of the code, in the principal-axis frame (as they
+    are without the frame). Real and imaginary parts rotate separately."""
+    if frame is None:
+        return values
+    out = []
+    for part in (values[:9], values[9:]):
+        t = frame.tensor([part[0:3], part[3:6], part[6:9]])
+        out.extend(t[0] + t[1] + t[2])
+    return out
+
+
 def spectra_of(state_ids, window):
-    """All the spectra of the given states public and active in the window."""
+    """All the spectra of the given states, public and active in the window.
+
+    Args:
+        state_ids: ids of stored :class:`~.node.models.ElectronicStates`.
+        window: the :class:`~.node.models.TimeWindow` of the query.
+
+    Returns:
+        list: :class:`Spectrum` objects, the recommended first
+        (:meth:`Spectrum.rank`).
+    """
     public = lambda prefix: models.public_filter(window, prefix=prefix + "state__task__")
     raw = models.active(models.CrossSectionAnalyses.objects.filter(state__in=state_ids), window).filter(public(""))
     joined = models.active(models.JoinedCrossSectionAnalyses.objects.filter(state__in=state_ids), window) \
@@ -239,9 +343,25 @@ def spectra_of(state_ids, window):
 
 
 def attach(states, window, requested):
-    """Choose the spectra of the exported `states` of a species (after
-    queryfunc.select_repetitions, which sets repetition_ids) and set their
-    Parameters. Returns the list of Spectrum to export, each once."""
+    """Choose the spectra of the exported states of a species and set their Parameters.
+
+    For each state, the spectra of all its repetitions are candidates. A
+    state named in the query gets all the spectra of its own stored states,
+    with the full tensors; any other state gets only the recommended
+    spectrum. Each spectrum gets its comment (recommended or not, the
+    others not exported) and is exported once.
+
+    Args:
+        states: the exported :class:`~.node.models.ElectronicStates` of one
+            species, after ``queryfunc.select_repetitions`` (which sets
+            ``repetition_ids``).
+        window: the :class:`~.node.models.TimeWindow` of the query.
+        requested: set of state ids named with MoleculeStateID.
+
+    Returns:
+        list: the :class:`Spectrum` objects to export. The states with
+        polarizability data get a ``Parameters`` list.
+    """
     groups = {s.state_id: set(getattr(s, "repetition_ids", ())) | {s.state_id} for s in states}
     everything = spectra_of(set().union(*groups.values()) if groups else set(), window)
     exported = {}

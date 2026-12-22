@@ -5,11 +5,11 @@ This file exists in two identical copies, one for qchitool
 (nodes/oacagliari/node/repetitions.py): the two applications have separate
 Django projects but read the same database, and must choose the same states.
 It uses only attributes that the models of both have, and imports no model.
-A test (updates/claude-handoff/tools/run_all_tests.sh) checks that the two
-copies are identical.
+Keep the two copies identical: change both in the same commit.
 
 Two stored states are repetitions of the same result (e.g. the same
 calculation redone with a newer release of the code) when they have:
+
 - the same molecular species (same InChI, charge included) and spin
   multiplicity;
 - the same level of theory: method, functional class, dispersion,
@@ -54,6 +54,7 @@ def level_options(task):
 
 
 def code_name(task):
+    """Name of the code of the calculation of a task (version ignored), or ""."""
     code = task.calc.code
     return (code.name or "").strip() if code is not None else ""
 
@@ -75,6 +76,7 @@ def level_key(task):
 
 
 def same_level(task1, task2):
+    """Whether two tasks have no conflicting DensityBasis (unknown for one of them counts as equal)."""
     d1, d2 = level_options(task1).get("DensityBasis"), level_options(task2).get("DensityBasis")
     return d1 is None or d2 is None or d1 == d2
 
@@ -91,16 +93,19 @@ def cml_coordinates(geometry):
 
 
 def same_geometry(c1, c2):
+    """Whether two coordinate lists (cml_coordinates) coincide within COORD_TOLERANCE (angstrom)."""
     return (c1 is not None and c2 is not None and len(c1) == len(c2) and all(
         a[0] == b[0] and all(abs(x - y) <= COORD_TOLERANCE for x, y in zip(a[1:], b[1:]))
         for a, b in zip(c1, c2)))
 
 
 def is_optimized(task):
+    """Whether the task is at a geometry of its own (task class OPTIMIZE or FREQUENCIES)."""
     return task.tasksclass.name in OPTIMIZED_CLASSES
 
 
 def quality(state):
+    """Quality index of the calculation of a state (higher is better; None counts as 0)."""
     q = state.task.calc.qual_index
     return q if q is not None else 0
 

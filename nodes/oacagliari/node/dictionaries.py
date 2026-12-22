@@ -1,3 +1,29 @@
+"""Mapping between the VAMDC dictionary and the node's objects.
+
+NodeSoftware reads two dictionaries from this module:
+
+``RETURNABLES``
+    For each VAMDC dictionary keyword written in the XSAMS output, where the
+    value comes from: ``'Object.attribute'`` or ``'Object.method()'``, where
+    ``Object`` is the singular of a list returned by
+    ``queryfunc.setupResults`` (``Molecule`` / ``MolecularSpecies``,
+    ``MoleculeState``, ``NormalMode``, ``MoleculeStructure``, ``Method``,
+    ``Source``, ``RadCros`` (``spectra.Spectrum``), ``RadTran``
+    (``radtrans.IRFundamental``), ``Parameter``
+    (``spectra.Parameter``)). A value without a dot is written as a
+    constant (units, NodeID, fixed descriptions).
+
+``RESTRICTABLES``
+    For each VAMDC keyword accepted in the WHERE clause of a query, the
+    Django lookup path from :class:`~.node.models.MolecularSpecies` that it
+    filters. The keys are also declared in the VOSI capabilities.
+
+Units in the output: state energies 1/cm (converted from hartree in
+``queryfunc``), harmonic frequencies MHz (stored in cm-1), IR intensities
+km/mol, photon energies eV, cross sections Mb, polarizabilities atomic units
+(bohr^3), transition wavenumbers 1/cm, Einstein A 1/s.
+"""
+
 RETURNABLES = {
 'NodeID':'OACagliari',
 'MethodID':'Method.id',
@@ -38,9 +64,9 @@ RETURNABLES = {
 'MoleculeStructureSourceRef': "MoleculeStructure.MoleculeStructureSourceRef", #kkk electronic state
 
 #Normal Modes
-'MoleculeNormalModes': 'MolecularSpecies.NomalModes', #'Molecule.',
-'MoleculeNormalModesMethod' : 'NormalMode.NormalModesMethod',
-'MoleculeNormalModesRef' : 'NormalMode.NormalModesSourceRef', #vibration analysis
+'MoleculeNormalModes': 'MolecularSpecies.NormalModes', #'Molecule.',
+'MoleculeNormalModeMethod' : 'NormalMode.NormalModesMethod',  # read by makePrimaryType (was ...ModesMethod, never written)
+'MoleculeNormalModeRef' : 'NormalMode.NormalModesSourceRef',  # SourceRefs of the analysis (was ...ModesRef, never written)
 'MoleculeNormalModeElectronicState': 'NormalMode.electronicstate', #'Molecule.',
 'MoleculeNormalModePointGroupSymmetry': 'NormalMode.pointgroupsymmetry', #'Molecule.',
 'MoleculeNormalModeID' : 'NormalMode.normalmodeidtype',
@@ -52,7 +78,7 @@ RETURNABLES = {
 'MoleculeNormalModeDisplacementVectorY3' : 'NormalMode.displacementvectorsy',
 'MoleculeNormalModeDisplacementVectorZ3' : 'NormalMode.displacementvectorsz',
 'MoleculeNormalModeDisplacementVectorRef' : 'NormalMode.displacementvectorselementref',
-'MoleculeNormalModeDisplacementVectorsUnit' : 'unitless', # normalised Cartesian displacements
+'MoleculeNormalModeDisplacementVectorsUnit' : 'unitless', # Cartesian displacements normalised to 1, principal-axis frame (principal_frame.py)
 
 # Photoabsorption spectra (spectra.py): cross section as a process, polarizability
 # as parameters of the state
@@ -141,6 +167,15 @@ RESTRICTABLES = {
 #'MoleculeMolecularWeight':'totalmolweight',
 'MoleculeNormalModeHarmonicFrequency' : 'tasks__electronicstates__vibrationalanalysesharmonic__tabulatedvibrations__frequency',
 'MoleculeNormalModeIntensity' : 'tasks__electronicstates__vibrationalanalysesharmonic__tabulatedvibrations__ir_intensity',
+# MethodID = 'harmonicN' (or IN (...)): the harmonic analysis N, the one with
+# Method id M<NodeID>-harmonicN in the output (queryfunc.harmonic_method_q);
+# only this form is accepted, other Method ids match nothing
+'MethodID' : 'tasks__electronicstates__vibrationalanalysesharmonic__vibrationalanalysesharmonic_id',
+# SearchScope = 'all': the restrictions on states and normal modes match every
+# active public row, and the answer exports all of them; default 'exported':
+# only the rows the answer exports (queryfunc.extract_search_scope). Handled
+# there, as AsOfDate; the entry declares the restrictable
+'SearchScope': 'time_stamp',
 }
 
 
