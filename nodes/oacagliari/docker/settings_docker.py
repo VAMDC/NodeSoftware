@@ -135,8 +135,18 @@ NODEVERSION = 9
 # Author of the self-reference Source of every XSAMS document
 SELF_SOURCE_AUTHOR = 'OA Cagliari PAH database, INAF - Osservatorio Astronomico di Cagliari'
 # versionOfSoftware in the capabilities: the image has no .git, so the
-# NodeSoftware version is written here (VAMDC/NodeSoftware, branch oacagliari-2026)
-NODESOFTWARE_VERSION = 'NodeSoftware master dee60175 + oacagliari-2026'
+# NodeSoftware version is written here (VAMDC/NodeSoftware)
+NODESOFTWARE_VERSION = 'NodeSoftware master ec6697d1 + node-info page'
+
+# The page for people at the root of the service (/tap/)
+NODE_TITLE = 'OA Cagliari PAH node (VAMDC)'
+NODE_DESCRIPTION = ('Computed molecular properties of polycyclic aromatic hydrocarbons '
+                    'and related species (structures, energies, vibrational modes, IR '
+                    'and electronic spectra, polarizabilities), from quantum chemistry '
+                    'calculations: INAF - Osservatorio Astronomico di Cagliari, '
+                    'in collaboration with IRAP (Toulouse).')
+NODE_LINKS = [('Web interface of the database (QChITool)', 'https://qchitool-pah.oa-cagliari.inaf.it/'),
+              ('Legacy PAH spectral database (static pages)', 'https://cosmicpah-qcals.oa-cagliari.inaf.it/')]
 
 # Largest answer (estimated, MB): the molecules beyond it are left out and
 # VAMDC-TRUNCATED gives the percentage of the matching molecules returned.

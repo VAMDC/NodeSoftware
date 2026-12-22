@@ -439,6 +439,42 @@ def availability(request):
     c={"accessURL" : getBaseURL(request), 'ok' : status, 'message' : message}
     return allowCORS(render(request, template_name='tap/availability.xml', context=c, content_type='text/xml'))
 
+def nodeinfo(request):
+    """ A page for people, at the root of the TAP service (e.g. /tap/).
+
+    It shows in a browser what capabilities and availability say to
+    machines: the access URLs (mirrors included), the versions, the sample
+    queries (as links to sync), the restrictables and returnables and
+    whether the database is reachable. Plain HTML from the server, with no
+    XSLT or JavaScript; the links are relative, so they keep the scheme
+    (http or https) and the host of the request. The standard endpoints
+    stay pure XML.
+
+    Optional settings: NODE_TITLE, NODE_DESCRIPTION (plain text) and
+    NODE_LINKS, a list of (label, URL) pairs, e.g. the node's own web site.
+    """
+    from urllib.parse import urlencode
+    (status, message) = dbConnected()
+    queries = [{'query': q,
+                'url': 'sync?' + urlencode({'LANG': 'VSS2', 'FORMAT': 'XSAMS', 'QUERY': q})}
+               for q in getattr(settings, 'EXAMPLE_QUERIES', []) or []]
+    c = {"accessURL": getBaseURL(request),
+         "NODEID": NODEID,
+         "TITLE": getattr(settings, 'NODE_TITLE', None) or 'VAMDC node %s' % NODEID,
+         "DESCRIPTION": getattr(settings, 'NODE_DESCRIPTION', ''),
+         "LINKS": getattr(settings, 'NODE_LINKS', []),
+         "MIRRORS": settings.MIRRORS,
+         "STANDARDS_VERSION": settings.VAMDC_STDS_VERSION,
+         "SOFTWARE_VERSION": settings.NODESOFTWARE_VERSION,
+         "QUERIES": queries,
+         "RESTRICTABLES": sorted(cleandict(DICTS.RESTRICTABLES)),
+         "RETURNABLES": sorted(cleandict(DICTS.RETURNABLES)),
+         "APPS": settings.VAMDC_APPS,
+         "ok": status == 'true',
+         "message": message,
+         }
+    return render(request, template_name='tap/node-info.html', context=c)
+
 def tables(request):
     c={"column_names_list" : DICTS.RETURNABLES.keys(), 'baseURL' : getBaseURL(request)}
     return allowCORS(render(request, template_name='tap/VOSI-tables.xml', context=c, content_type='text/xml'))
