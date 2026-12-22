@@ -35,7 +35,7 @@ from . import models
 from . import principal_frame
 
 MB_PER_A2 = 100.0
-BOHR_A = 0.529177210544            # as qchitool/tools/photoabsorption.py
+BOHR_A = 0.529177210903            # CODATA 2018, as qchitool/tools/constants.py
 AU_PER_A3 = 1.0 / BOHR_A ** 3
 TD_RUNS_TAG = "TD runs: "          # qchitool/parser/octopus/tdruns.py
 # checked on the stored data: sigma = (4 pi omega / c) Im(alpha)
