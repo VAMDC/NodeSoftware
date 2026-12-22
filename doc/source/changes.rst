@@ -23,6 +23,14 @@ without building the document (with mod_wsgi, set ``WSGIMapHEADToGET Off``),
 and a FORMAT other than XSAMS is an error unless the node has
 *returnResults()*.
 
+The root of the TAP service (``/tap/``) now shows an HTML page for people: what
+the node is, its endpoints and status, the sample queries and the query
+keywords. The optional settings *NODE_TITLE*, *NODE_DESCRIPTION* and
+*NODE_LINKS* (a list of (label, URL) pairs) fill it in. The sample queries are
+links to /sync with ``rel="nofollow"``; since every sync request is a full query
+and a Query Store entry, also exclude ``/yournode/tap/sync`` in your site's
+robots.txt.
+
 XSAMS output fixes, mostly from the OA-Cagliari PAH node (Giacomo Mulas): the
 data series of cross sections (*DataList*, *LinearSequence* or *DataFile*, errors
 in *Accuracy*; the ``parameter`` attribute now comes from the *...Name*

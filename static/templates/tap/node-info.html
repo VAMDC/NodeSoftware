@@ -45,7 +45,7 @@ queries go to <code>sync</code>.</p>
 {% if QUERIES %}
 <h2>Sample queries</h2>
 <p>Each link runs the query and downloads the XSAMS document.</p>
-<ul>{% for q in QUERIES %}<li><a class="query" href="{{ q.url }}">{{ q.query }}</a></li>{% endfor %}</ul>
+<ul>{% for q in QUERIES %}<li><a class="query" rel="nofollow" href="{{ q.url }}">{{ q.query }}</a></li>{% endfor %}</ul>
 {% endif %}
 
 <h2>Query keywords</h2>
