@@ -316,7 +316,10 @@ def sync(request):
     tap=TAPQUERY(request)
     if not tap.isvalid:
         emsg = 'TAP-Request invalid: %s'%tap.errormsg
-        log.error(emsg)
+        # the client's mistake, not ours: below ERROR, so that it is not mailed to ADMINS
+        log.warning('%s [%s from %s, User-Agent: %s]', ' '.join(emsg.split()), request.method,
+                    request.META.get('HTTP_X_FORWARDED_FOR') or request.META.get('REMOTE_ADDR'),
+                    request.META.get('HTTP_USER_AGENT'))
         return tapServerError(status=400,errmsg=emsg)
 
     # if the requested format is not XSAMS, hand over to the node QUERYFUNC
