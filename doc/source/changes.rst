@@ -31,6 +31,14 @@ links to /sync with ``rel="nofollow"``; since every sync request is a full query
 and a Query Store entry, also exclude ``/yournode/tap/sync`` in your site's
 robots.txt.
 
+Limits on what one request can cost: a query may have *MAX_QUERY_LENGTH*
+characters (default 20000), and with the optional setting *QUERY_TIMEOUT*
+selecting the data (*setupResults()*) may take that many seconds (no limit by
+default); beyond that the answer is an error 400. If your web server ends slow
+requests anyway, a value just below its timeout gives the client an explanation
+instead. The output of a large result is not limited. Invalid requests are
+logged as warnings with the client's address, no longer mailed to *ADMINS*.
+
 XSAMS output fixes, mostly from the OA-Cagliari PAH node (Giacomo Mulas): the
 data series of cross sections (*DataList*, *LinearSequence* or *DataFile*, errors
 in *Accuracy*; the ``parameter`` attribute now comes from the *...Name*

@@ -127,7 +127,7 @@ def mergeQwithLogic(qdict, logic):
     try:
         return eval(' '.join(expr), {'__builtins__': {}}, env)
     except Exception as e:
-        log.error(f"Eval of logic with Qs failed: {e}")
+        raise ValueError('Could not combine the restrictions of the query') from e
 
 
 

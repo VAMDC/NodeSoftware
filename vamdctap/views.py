@@ -33,6 +33,15 @@ DICTS = import_module(settings.NODEPKG+'.dictionaries')
 NODEID = CaselessDict(DICTS.RETURNABLES)['NodeID']
 from .generators import *
 from .sqlparse import SQL
+from .deadline import queryDeadline, QueryTimeout
+
+# Seconds that the database may take to select the data, before the output
+# starts. No limit by default: what is too slow depends on the node.
+QUERY_TIMEOUT = getattr(settings, 'QUERY_TIMEOUT', None)
+# Characters; the time to parse a query grows with its length
+MAX_QUERY_LENGTH = getattr(settings, 'MAX_QUERY_LENGTH', 20000)
+# Notifications waiting for a slow Query Store, per process
+QUERY_STORE_SLOTS = threading.BoundedSemaphore(50)
 
 REQUESTABLES = [req.lower() for req in [\
  'AtomStates',
@@ -144,6 +153,11 @@ class TAPQUERY(object):
             self.query = self.request['QUERY'][0]
         except: 
             self.errormsg += 'Cannot find QUERY in request.\n'
+        else:
+            if len(self.query) > MAX_QUERY_LENGTH:
+                self.errormsg += 'QUERY is longer than %d characters.\n' % MAX_QUERY_LENGTH
+                self.isvalid = False
+                return
 
         try:
             self.format = self.request['FORMAT'][0]
@@ -257,7 +271,6 @@ def CORS_request(request):
 def logCentral(sync):
     def wrapper(request, *args, **kwargs):
         response = sync(request, *args, **kwargs)
-        taprequest = TAPQUERY(request)
         #log the request in the query store
         #if the request comes from the query store it is ignored
         user_agent = request.META.get('HTTP_USER_AGENT')
@@ -276,11 +289,14 @@ def logCentral(sync):
                        'accessType': request.method,   # HEAD or GET
                        'outputFormatVersion': settings.VAMDC_STDS_VERSION,
                        'dataURL': "%ssync?%s"%(getBaseURL(request), request.META['QUERY_STRING']),
-                       'query' :  str(taprequest)
+                       'query' :  str(request.tap)
                        }
             # don't let a slow Query Store hold up the response
-            threading.Thread(target=sendToQueryStore, args=(logdata,),
-                             daemon=True).start()
+            if QUERY_STORE_SLOTS.acquire(blocking=False):
+                threading.Thread(target=sendToQueryStore, args=(logdata,),
+                                 daemon=True).start()
+            else:
+                log.warning('Query Store too slow, not notified of: %s' % request.token)
         return response
     return wrapper
 
@@ -302,6 +318,8 @@ def sendToQueryStore(logdata):
         if logreq.status_code != 200:
           log.warning('Query Store returned code: %s' % logreq.status_code)
           log.debug('QS reply text:\n%s' % logreq.text)
+    finally:
+        QUERY_STORE_SLOTS.release()
 
 
 @logCentral
@@ -313,7 +331,7 @@ def sync(request):
         return CORS_request(request)
 
     log.info('Request from %s: %s'%(request.META['REMOTE_ADDR'], request.GET or request.POST))
-    tap=TAPQUERY(request)
+    tap = request.tap = TAPQUERY(request)
     if not tap.isvalid:
         emsg = 'TAP-Request invalid: %s'%tap.errormsg
         # the client's mistake, not ours: below ERROR, so that it is not mailed to ADMINS
@@ -332,7 +350,13 @@ def sync(request):
         return tapServerError(status=400, errmsg='FORMAT=%s is not supported by this node, only XSAMS.' % tap.format)
 
     # otherwise, setup the results and build the XSAMS response here
-    try: querysets = QUERYFUNC.setupResults(tap)
+    try:
+        with queryDeadline(QUERY_TIMEOUT):
+            querysets = QUERYFUNC.setupResults(tap)
+    except QueryTimeout:
+        emsg = 'The query took longer than %s seconds. Please restrict it further.' % QUERY_TIMEOUT
+        log.warning('%s %s' % (emsg, ' '.join(tap.query.split())))
+        return tapServerError(status=400, errmsg=emsg)
     except Exception as err:
         emsg = 'Query processing in setupResults() failed: %s'%err
         log.debug(emsg)
