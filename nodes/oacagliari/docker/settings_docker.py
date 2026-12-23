@@ -135,13 +135,18 @@ QUERY_STORE_ACTIVE = os.environ.get('VAMDC_QUERY_STORE', '0') == '1'
 # 9: 2026-12-20, the IR fundamentals of each state with normal modes are
 #    radiative transitions (harmonic wavenumber, Einstein A, idealised
 #    intensity in km/mol), with select * and radiativetransitions.
-NODEVERSION = 9
+# 10: 2026-12-21, geometries, normal modes and polarizability tensors in the
+#    principal-axis frame of the molecule, displacement vectors normalised
+#    to 1 whatever the code; normal modes with methodRef and SourceRefs; the
+#    best harmonic analysis of a state, all with MoleculeStateID, the ones
+#    named with MethodID = 'harmonic<id>'.
+NODEVERSION = 10
 
 # Author of the self-reference Source of every XSAMS document
 SELF_SOURCE_AUTHOR = 'OA Cagliari PAH database, INAF - Osservatorio Astronomico di Cagliari'
 # versionOfSoftware in the capabilities: the image has no .git, so the
 # NodeSoftware version is written here (VAMDC/NodeSoftware)
-NODESOFTWARE_VERSION = 'NodeSoftware master ec6697d1 + node-info page'
+NODESOFTWARE_VERSION = 'NodeSoftware master eb9425de'
 
 # The page for people at the root of the service (/tap/)
 NODE_TITLE = 'OA Cagliari PAH node (VAMDC)'
