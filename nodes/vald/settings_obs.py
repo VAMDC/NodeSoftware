@@ -3,6 +3,7 @@ from settings_default import *
 DEBUG = False
 #DEBUG = True
 TRANSLIM = 200000
+QUERY_TIMEOUT = 280 # just below gunicorn's -t 300, which kills the worker
 QUERY_STORE_ACTIVE = True
 SERVE_STATIC = False
 

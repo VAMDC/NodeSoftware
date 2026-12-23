@@ -50,7 +50,8 @@ def returnHeaders(transs):
         headers['COUNT-ATOMS'] = atoms_count
         headers['COUNT-MOLECULES'] = molecules_count
         headers['COUNT-SPECIES'] = atoms_count + molecules_count
-        sids = transs.values_list('upstate_id','lostate_id')
+        # iterator(): the queryset would keep all the rows in memory
+        sids = transs.values_list('upstate_id','lostate_id').iterator(chunk_size=10000)
         sids = set(item for s in sids for item in s)
         headers['COUNT-STATES'] = len(sids)
     else:
