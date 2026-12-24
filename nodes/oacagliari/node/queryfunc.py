@@ -36,6 +36,7 @@ from . import dictionaries
 from . import models # this imports models.py from the same directory as this file
 from . import repetitions  # same file as qchitool/tools/repetitions.py
 from . import spectra
+from . import hyperpolarizability  # static first hyperpolarizability (qchitool/tools/static_response.py)
 from . import principal_frame  # frame of the output, as qchitool/tools/eckart.py
 from . import radtrans
 #from SOAPpy.wstools.WSDLTools import Element
@@ -1209,6 +1210,23 @@ def setupResults(sql, limit=1000):
                             .prefetch_related(basis_of_tasks()).get(pk=spectrum.own_state_id))
             description, bibliographies = source_state.task.returnmethoddescriptionandbib(w)
             new_method = models.Method(spectrum.method, (spectrum.settings() + description, bibliographies), result_sources)
+            for source in new_method.Sources:
+                if source.SourceID not in [s.SourceID for s in result_sources]:
+                    result_sources.append(source)
+            methods.append(new_method)
+        # static first hyperpolarizability, after the spectra (hyperpolarizability.py)
+        for beta in (hyperpolarizability.attach(molecular_specie.States, w, own_requested) if with_spectra else ()):
+            for bib in models.active_bibliographies(models.HyperpolarisabilitiesBibliographies, 'hyperpolarisabilities',
+                                                    beta.row, w):
+                if bib.bibtex:
+                    if bib.bib_id not in [s.SourceID for s in result_sources]:
+                        result_sources.append(bib.bibtextoref())
+                    beta.refs.append(bib.bib_id)
+            source_state = (models.ElectronicStates.objects.select_related('task__calc__code')
+                            .defer(*['task__calc__' + f for f in repetitions.BIG_CALC_FIELDS])
+                            .prefetch_related(basis_of_tasks()).get(pk=beta.row.state_id))
+            description, bibliographies = source_state.task.returnmethoddescriptionandbib(w)
+            new_method = models.Method(beta.method, (beta.settings() + description, bibliographies), result_sources)
             for source in new_method.Sources:
                 if source.SourceID not in [s.SourceID for s in result_sources]:
                     result_sources.append(source)

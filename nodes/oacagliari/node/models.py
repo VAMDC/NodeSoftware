@@ -1311,6 +1311,64 @@ class Polarisabilities(models.Model):
     objects = models.Manager() # The default manager.
     alive_objects = GenericModelNotExpiredManager()
 
+class Hyperpolarisabilities(models.Model):
+    """Static first hyperpolarizability of a state, from Octopus finite-field runs (exported by
+    ``hyperpolarizability.py``). Ten components of the fully symmetric tensor, atomic units, Taylor
+    convention, frame of the stored geometry; an empty one is not determined."""
+    hyperpol_id = models.AutoField(primary_key=True)
+    state = models.ForeignKey('ElectronicStates', on_delete=models.DO_NOTHING)
+    task = models.ForeignKey('Tasks', on_delete=models.DO_NOTHING)
+    polarisabilities = models.ForeignKey('Polarisabilities', null=True, blank=True, on_delete=models.DO_NOTHING)
+    field_strength = models.FloatField(null=True, blank=True)
+    dipole_x = models.FloatField(null=True, blank=True)
+    dipole_y = models.FloatField(null=True, blank=True)
+    dipole_z = models.FloatField(null=True, blank=True)
+    beta_xxx = models.FloatField(null=True, blank=True)
+    beta_yyy = models.FloatField(null=True, blank=True)
+    beta_zzz = models.FloatField(null=True, blank=True)
+    beta_xxy = models.FloatField(null=True, blank=True)
+    beta_xxz = models.FloatField(null=True, blank=True)
+    beta_xyy = models.FloatField(null=True, blank=True)
+    beta_yyz = models.FloatField(null=True, blank=True)
+    beta_xzz = models.FloatField(null=True, blank=True)
+    beta_yzz = models.FloatField(null=True, blank=True)
+    beta_xyz = models.FloatField(null=True, blank=True)
+    details = models.TextField(blank=True)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.IntegerField(null=True, blank=True, verbose_name="Quality Index")
+    comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+
+    COMPONENTS = ("xxx", "yyy", "zzz", "xxy", "xxz", "xyy", "yyz", "xzz", "yzz", "xyz")
+
+    class Meta:
+        db_table = 'hyperpolarisabilities'
+
+    def components(self):
+        """``{"xxx": value or None, ...}`` (atomic units, frame of the stored geometry)."""
+        return {c: getattr(self, "beta_" + c) for c in self.COMPONENTS}
+
+    objects = models.Manager()
+    alive_objects = GenericModelNotExpiredManager()
+
+
+class HyperpolarisabilitiesBibliographies(models.Model):
+    """Link between a static hyperpolarizability and its references."""
+    id = models.AutoField(primary_key=True)
+    hyperpolarisabilities = models.ForeignKey('Hyperpolarisabilities', on_delete=models.DO_NOTHING)
+    bibliography = models.ForeignKey('Bibliography', on_delete=models.DO_NOTHING)
+    time_stamp = models.DateTimeField(null=True, blank=True)
+    qual_index = models.IntegerField(null=True, blank=True, verbose_name="Quality Index")
+    comments = models.TextField(blank=True)
+    time_exp = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'hyperpolarisabilities_bibliographies'
+
+    objects = models.Manager()
+    alive_objects = GenericModelNotExpiredManager()
+
+
 class PolarisabilitiesBibliographies(models.Model):
     """Link between a polarizability and its references."""
     id = models.AutoField(primary_key= True)
