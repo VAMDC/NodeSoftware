@@ -184,6 +184,32 @@ def parse_asofdate(value, end_of_day):
     return moment
 
 
+def canonical_restrictables(rs):
+    """Write the name of each restriction as it is in ``RESTRICTABLES``.
+
+    VSS2 names are case-insensitive, and ``vamdctap.sqlparse`` looks them up
+    so; this node compares them with the exact names (access scope of the
+    data of the tasks, unit conversions, AsOfDate, SearchScope): written in
+    another case, a restriction on the states would escape the filters of
+    public and active data. Unknown names are refused.
+
+    Args:
+        rs: dict of the parsed restrictions, ``{key: [name, op, value...]}``,
+            changed in place.
+
+    Raises:
+        ValueError: a name that is not a restrictable of this node.
+    """
+    names = {name.lower(): name for name in dictionaries.RESTRICTABLES}
+    for k, r in list(rs.items()):
+        if not r:
+            continue
+        name = names.get(str(r[0]).lower())
+        if name is None:
+            raise ValueError("unknown restrictable: %s" % str(r[0])[:80])
+        rs[k] = [name] + list(r[1:])
+
+
 def extract_time_window(logic, rs):
     """Find the AsOfDate restrictions among the parsed restrictions.
 
@@ -203,7 +229,8 @@ def extract_time_window(logic, rs):
         ValueError: for the uses of AsOfDate that this node does not support
             (OR or NOT in the query, a period with one end only, ``=``
             combined with another AsOfDate, an unknown operator, a period
-            that ends before it starts, an invalid date).
+            that ends before it starts, an invalid date, a date in the
+            future). A period that ends in the future ends now instead.
     """
     keys = [k for k, r in rs.items() if r and r[0] == ASOFDATE]
     if not keys:
@@ -233,7 +260,13 @@ def extract_time_window(logic, rs):
                          "AsOfDate >= 'D1' AND AsOfDate <= 'D2'")
     if start > end:
         raise ValueError("AsOfDate: the period starts after its end")
-    return models.TimeWindow(start, end), keys
+    # never later than now: a publication scheduled for a future date
+    # (TaskPublications.public_from) must not be exported before that date,
+    # and its date must not be revealed
+    now = timezone.now()
+    if start > now:
+        raise ValueError("AsOfDate: the date is in the future")
+    return models.TimeWindow(start, min(end, now)), keys
 
 
 # Data of a molecule whose insertion/expiry times are reported as changes.
@@ -1055,6 +1088,7 @@ def setupResults(sql, limit=1000):
         molecularspecies = models.MolecularSpecies.objects.all()
     else:
         logic, rs, count = splitWhere(sql.where)
+        canonical_restrictables(rs)
         requested = requested_state_ids(rs)
         requested_analyses = requested_harmonic_ids(rs)
         # AsOfDate selects the data in time, it is not a filter on the
@@ -1114,9 +1148,6 @@ def setupResults(sql, limit=1000):
     # the matching molecules' data give the Last-Modified header and, with
     # AsOfDate, the history reported in the self-reference Source
     w = window or models.TimeWindow()
-    events = change_events(molecularspecies, w.end)
-    if window:
-        sql.selfsource_comments = describe_changes(window, events)
     # only the molecules with at least one electronic state active in the
     # window (checked in the database, so that counts and truncation are right)
     active_states = (models.ElectronicStates.objects.filter(task__species=OuterRef('pk'))
@@ -1124,6 +1155,11 @@ def setupResults(sql, limit=1000):
                      .filter(models.active_filter(models.Tasks, w, prefix='task__'))
                      .filter(models.public_filter(w, prefix='task__')))
     molecularspecies = models.active(molecularspecies, w).filter(Exists(active_states))
+    # the changes of the molecules exported only: a species with private data
+    # only must not show its insertion time in Last-Modified or in the history
+    events = change_events(molecularspecies, w.end)
+    if window:
+        sql.selfsource_comments = describe_changes(window, events)
 
     # count the number of matches, make a simple truncation if there are
     # too many (record the coverage in the returned header) 

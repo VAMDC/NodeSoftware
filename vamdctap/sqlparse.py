@@ -84,7 +84,7 @@ def splitWhere(ws, counter=0):
     rests = {}
     for w in ws:
         if type(w) == str: logic.append(w)
-        elif w[1] in OPTRANS:
+        elif isinstance(w[1], str) and w[1] in OPTRANS:  # a nested group is a ParseResults (unhashable in pyparsing 3.3)
             logic.append('r%s'%counter)
             rests[str(counter)] = w.asList()
             counter += 1
