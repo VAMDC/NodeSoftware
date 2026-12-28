@@ -71,8 +71,12 @@ end = datetime.datetime.combine(day, datetime.time.max, tzinfo=UTC)
 expected = M.MolecularSpecies.objects.filter(charge=2, time_stamp__lte=end,
     tasks__electronicstates__time_stamp__lte=end).distinct().count()
 r, comment = results(BASE + " and AsOfDate = '2025-06-25'")
+# an intermediate date: some dications by then, not all of the ones ever
+# inserted (not "fewer than now": states expired since then can make the
+# number of today smaller than the one of that day)
+ever = M.MolecularSpecies.objects.filter(charge=2).count()
 check("AsOfDate = 2025-06-25 -> molecules inserted by then",
-      summary(r)[0] == expected and 0 < expected < now[0], (summary(r), "expected", expected))
+      summary(r)[0] == expected and 0 < expected < ever, (summary(r), "expected", expected, "ever", ever))
 check("snapshot comment", "Data as of 2025-06-25 23:59:59 UTC" in comment, comment.splitlines()[0])
 check("Last-Modified <= end of the day", summary(r)[2] <= end, summary(r)[2])
 

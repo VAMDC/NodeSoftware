@@ -19,9 +19,14 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 NODEDIR = os.path.dirname(os.path.dirname(HERE))      # nodes/oacagliari
 ROOT = os.path.dirname(os.path.dirname(NODEDIR))       # the NodeSoftware tree
-for path in (NODEDIR, os.path.dirname(NODEDIR), ROOT):
-    if path not in sys.path:
-        sys.path.insert(0, path)
+# NODEDIR must come first: "settings_default" has to be the node's symlink
+# (nodes/oacagliari/settings_default.py), whose BASE_PATH is the tree, not
+# nodes/settings_default.py, whose BASE_PATH is the directory above the tree
+# (there Django finds no template, e.g. for the TAP error document)
+for path in (ROOT, os.path.dirname(NODEDIR), NODEDIR):
+    if path in sys.path:
+        sys.path.remove(path)
+    sys.path.insert(0, path)
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "nodes.oacagliari.settings")
 
 import django  # noqa: E402
