@@ -140,7 +140,11 @@ QUERY_STORE_ACTIVE = os.environ.get('VAMDC_QUERY_STORE', '0') == '1'
 #    to 1 whatever the code; normal modes with methodRef and SourceRefs; the
 #    best harmonic analysis of a state, all with MoleculeStateID, the ones
 #    named with MethodID = 'harmonic<id>'.
-NODEVERSION = 10
+# 11: 2026-12-28, static first hyperpolarizability of the states as
+#    Parameters (norm of the vector part, beta_par, vector and tensor in the
+#    principal-axis frame; from another repetition of a state only when its
+#    geometry is the same, else norm and beta_par alone).
+NODEVERSION = 11
 
 # Author of the self-reference Source of every XSAMS document
 SELF_SOURCE_AUTHOR = 'OA Cagliari PAH database, INAF - Osservatorio Astronomico di Cagliari'

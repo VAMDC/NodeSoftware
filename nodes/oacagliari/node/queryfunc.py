@@ -259,6 +259,9 @@ CHANGE_TRACKED = (
     ('TabulatedCrossSections', 'crosssectionanalyses__state__task__species__in',
      'crosssectionanalyses__state__task_id__in'),
     ('JoinedCrossSectionAnalyses', 'state__task__species__in', 'state__task_id__in'),
+    ('Hyperpolarisabilities', 'state__task__species__in', 'state__task_id__in'),
+    ('HyperpolarisabilitiesBibliographies', 'hyperpolarisabilities__state__task__species__in',
+     'hyperpolarisabilities__state__task_id__in'),
 )
 
 

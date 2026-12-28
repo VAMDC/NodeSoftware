@@ -16,16 +16,29 @@ that says exactly what it is, a Method and the references of the result:
   principal-axis frame (MatrixData, one row), only when all ten are known.
 
 Units: atomic (e^3 a0^3 / E_h^2; 1 a.u. = 8.6392e-33 esu), Taylor convention
-mu_i(F) = mu_i + alpha_ij F_j + 1/2 beta_ijk F_j F_k. The frame is that of
-the MoleculeStructure: origin at the centre of mass, axes along the
-principal axes of inertia (beta does not depend on the origin).
+mu_i(F) = mu_i + alpha_ij F_j + 1/2 beta_ijk F_j F_k. The vector and the
+tensor are in the frame of the MoleculeStructure: origin at the centre of
+mass, axes along the principal axes of inertia (beta does not depend on the
+origin).
 
 Which row. qchitool stores one per complete set of finite-field runs
 (``qchitool/tools/octopus_fieldsets.py``). Among the repetitions of an
-exported state, the public rows active in the window are candidates; the one
-exported has the highest quality index, then is the most recent. A state
-named with MoleculeStateID gets the row of its own stored state when it has
-one.
+exported state, the rows active in the window whose task is public (both the
+task of the row and that of its state) are candidates; the one exported has
+the highest quality index, then is the most recent. A state named with
+MoleculeStateID gets the row of its own stored state when it has one.
+
+Frame of a row of another repetition. The components are rotated to the
+principal-axis frame of the geometry of the row's own state, and the signs
+of those axes follow the orientation of the code frame
+(``principal_frame.py``). A row computed for another repetition of the
+exported state is therefore in the frame of the exported MoleculeStructure
+only when its geometry is the same, atom by atom
+(``queryfunc.same_geometry``): then the vector and the tensor are exported;
+otherwise only the quantities that do not depend on the frame (the norm and
+beta_par), and the comments name the MoleculeStateID whose query returns the
+vector and the tensor. Every Parameter from another repetition names it, as
+the spectra do (``spectra.py``).
 """
 from . import models
 from . import principal_frame
@@ -44,6 +57,11 @@ def number(x):
     this also removes the 1e-9 left by the rotation of the components that are zero)."""
     x = round(x, 3)
     return "%.6g" % (x if x else 0.0)
+
+
+def strength(x):
+    """A field strength (a.u.) as text: all its significant digits (``number`` would round 0.0004 to 0)."""
+    return "%g" % x
 
 
 def tensor(values):
@@ -70,11 +88,29 @@ class Hyperpolarizability(object):
         row: the row.
         method: id of its Method (``staticresponse-<pk>``).
         refs: ids of its references (filled by the caller).
-        frame: principal-axis frame of the geometry, or None (then the frame of the code is used).
+        frame: principal-axis frame of the geometry of the row's state, or None (then the frame of the
+            code is used).
+        state_id: the exported state the values are given for.
+        own: the row belongs to a stored state merged in the exported one.
+        same_frame: the vector and the tensor are in the frame of the exported MoleculeStructure (the row
+            belongs to the exported state, or its geometry is the same atom by atom).
+
+    Args:
+        row: the ``Hyperpolarisabilities`` row.
+        window: the :class:`~.node.models.TimeWindow` of the query.
+        state: the exported state (default: the state of the row).
     """
 
-    def __init__(self, row, window):
+    def __init__(self, row, window, state=None):
+        from .spectra import groups_own
         self.row, self.window = row, window
+        self.state_id = state.state_id if state is not None else row.state_id
+        self.own = state is None or row.state_id in groups_own(state)
+        if state is None or row.state.task_id == state.task_id:
+            self.same_frame = True
+        else:
+            from .queryfunc import same_geometry
+            self.same_frame = same_geometry(row.state.task, state.task, window)
         self.method = "staticresponse-%d" % row.pk
         self.refs = []
         geometry = models.geometry_of(row.state.task, window)
@@ -104,30 +140,50 @@ class Hyperpolarizability(object):
 
     def settings(self):
         """Text of the Method: how the static response was computed."""
-        return ("Static response from Octopus ground states in static uniform electric fields of %s a.u. "
+        field = self.row.field_strength
+        return ("Static response from Octopus ground states in static uniform electric fields%s "
                 "(zero field and +-F along x, y, z); dipoles fitted to second order in the field by least squares. "
-                % number(self.row.field_strength or 0.0))
+                % ("" if field is None else " of %s a.u." % strength(field)))
+
+    def notes(self, frame_dependent):
+        """Text added to the comment of a Parameter: where the values come from.
+
+        Args:
+            frame_dependent: the Parameter is the vector or the tensor.
+        """
+        if self.own:
+            return ""
+        text = " Computed for another repetition of this state, MoleculeStateID %d." % self.row.state_id
+        if frame_dependent:
+            text += " Its geometry is the same as the one of this state."
+        elif not self.same_frame:
+            text += (" The vector and the tensor are not given here: they are in the frame of the geometry of "
+                     "that state, which is not the geometry of this one; a query with MoleculeStateID = %d returns "
+                     "them." % self.row.state_id)
+        return text
 
     def parameters(self):
         """The Parameter objects of the state."""
         out = []
+        scalar, vector = self.notes(False), self.notes(True)
         if self.has_vector:
             out.append(Value(self, "static first hyperpolarizability, vector part norm",
                              "Norm of the vector part beta_i = sum_j beta_ijj of the static first hyperpolarizability. "
-                             + UNIT, sum(x * x for x in self.vector) ** 0.5))
+                             + UNIT + scalar, sum(x * x for x in self.vector) ** 0.5))
             if self.parallel is not None:
                 out.append(Value(self, "static first hyperpolarizability along the dipole",
                                  "beta_par = (3/5) mu . beta_vec / |mu|, static limit (the quantity of EFISH "
-                                 "measurements). " + UNIT, self.parallel))
-            out.append(Row(self, "static first hyperpolarizability vector",
-                           "Vector part beta_i = sum_j beta_ijj of the static first hyperpolarizability. " + UNIT + " "
-                           + self.frame_text() + " One row; ColRefs are the components.",
-                           ["beta_x", "beta_y", "beta_z"], self.vector))
-        if self.complete:
+                                 "measurements). " + UNIT + scalar, self.parallel))
+            if self.same_frame:
+                out.append(Row(self, "static first hyperpolarizability vector",
+                               "Vector part beta_i = sum_j beta_ijj of the static first hyperpolarizability. " + UNIT
+                               + " " + self.frame_text() + " One row; ColRefs are the components." + vector,
+                               ["beta_x", "beta_y", "beta_z"], self.vector))
+        if self.complete and self.same_frame:
             out.append(Row(self, "static first hyperpolarizability tensor",
                            "Static first hyperpolarizability tensor beta_ijk, fully symmetric (ten independent "
-                           "components). " + UNIT + " " + self.frame_text() + " One row; ColRefs are the components.",
-                           ["beta_" + c for c in COMPONENTS],
+                           "components). " + UNIT + " " + self.frame_text() + " One row; ColRefs are the components."
+                           + vector, ["beta_" + c for c in COMPONENTS],
                            [self.t[AXIS[c[0]]][AXIS[c[1]]][AXIS[c[2]]] for c in COMPONENTS]))
         return out
 
@@ -214,6 +270,7 @@ def attach(states, window, requested):
         ids = set(getattr(state, "repetition_ids", ())) | groups_own(state)
         rows = models.active(models.Hyperpolarisabilities.objects.filter(state__in=ids), window) \
             .filter(models.public_filter(window, prefix="state__task__")) \
+            .filter(task_id__in=models.public_task_ids(window)) \
             .select_related("state__task__species").order_by("-qual_index", "-time_stamp", "-pk")
         own = groups_own(state)
         if own & requested:
@@ -224,7 +281,7 @@ def attach(states, window, requested):
         if row is None or row.pk in exported:
             continue
         exported.add(row.pk)
-        h = Hyperpolarizability(row, window)
+        h = Hyperpolarizability(row, window, state)
         params = h.parameters()
         if not params:
             continue
