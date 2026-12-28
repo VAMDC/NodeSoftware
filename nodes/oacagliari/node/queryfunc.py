@@ -229,8 +229,10 @@ def extract_time_window(logic, rs):
         ValueError: for the uses of AsOfDate that this node does not support
             (OR or NOT in the query, a period with one end only, ``=``
             combined with another AsOfDate, an unknown operator, a period
-            that ends before it starts, an invalid date, a date in the
-            future). A period that ends in the future ends now instead.
+            that ends before it starts, an invalid date, a date or period
+            that begins in the future). A date or period that has begun but
+            ends in the future (``AsOfDate = '<today>'``, a period up to a
+            future date) ends now instead.
     """
     keys = [k for k, r in rs.items() if r and r[0] == ASOFDATE]
     if not keys:
@@ -240,6 +242,7 @@ def extract_time_window(logic, rs):
                          "restrictions using AND")
     start = end = None
     snapshot = False
+    begins = None  # first instant the request refers to
     for k in keys:
         op, values = rs[k][1], rs[k][2:]
         if len(values) != 1:
@@ -247,6 +250,7 @@ def extract_time_window(logic, rs):
         if op == '=':
             snapshot = True
             start = end = parse_asofdate(values[0], end_of_day=True)
+            begins = parse_asofdate(values[0], end_of_day=False)
         elif op in ('>', '>='):
             start = parse_asofdate(values[0], end_of_day=False)
         elif op in ('<', '<='):
@@ -262,11 +266,13 @@ def extract_time_window(logic, rs):
         raise ValueError("AsOfDate: the period starts after its end")
     # never later than now: a publication scheduled for a future date
     # (TaskPublications.public_from) must not be exported before that date,
-    # and its date must not be revealed
+    # and its date must not be revealed. A date without time means the end
+    # of that day, so for = the test is on the beginning of the day: today
+    # is accepted, and cut to now.
     now = timezone.now()
-    if start > now:
+    if (begins if snapshot else start) > now:
         raise ValueError("AsOfDate: the date is in the future")
-    return models.TimeWindow(start, min(end, now)), keys
+    return models.TimeWindow(min(start, now), min(end, now)), keys
 
 
 # Data of a molecule whose insertion/expiry times are reported as changes.
