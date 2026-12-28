@@ -410,3 +410,32 @@ class TestBibTex(TestCase):
 
 if __name__ == "__main__":
     print("You should usually run this module from the ExampleNode node with 'manage.py test'.")
+
+
+class TestSplitWhere(unittest.TestCase):
+    "sqlparse.splitWhere with nested groups"
+
+    def test_unhashable_groups(self):
+        """Parentheses work even where ParseResults is unhashable.
+
+        pyparsing commit a6ae98ba gives ParseResults an __eq__ and so no
+        __hash__; the nested groups are made unhashable here, so that the test
+        does not depend on the pyparsing installed.
+        """
+        from pyparsing import ParseResults
+        from vamdctap import sqlparse
+
+        class Unhashable(ParseResults):
+            __hash__ = None
+
+        def unhashable(tokens):
+            if isinstance(tokens, ParseResults):
+                return Unhashable([unhashable(t) for t in tokens])
+            return tokens
+
+        query = "select * where ((A = 1) or B > 2) and C < 3"
+        where = unhashable(sqlparse.SQL.parseString(query).where)
+        logic, rests, count = sqlparse.splitWhere(where)
+        self.assertEqual(count, 3)
+        self.assertEqual(sorted(r[0] for r in rests.values()), ['A', 'B', 'C'])
+        self.assertEqual([t for t in logic if t.startswith('r')], ['r0', 'r1', 'r2'])
