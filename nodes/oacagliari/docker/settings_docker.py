@@ -157,9 +157,17 @@ NODEVERSION = 11
 
 # Author of the self-reference Source of every XSAMS document
 SELF_SOURCE_AUTHOR = 'OA Cagliari PAH database, INAF - Osservatorio Astronomico di Cagliari'
-# versionOfSoftware in the capabilities: the image has no .git, so the
-# NodeSoftware version is written here (VAMDC/NodeSoftware)
-NODESOFTWARE_VERSION = 'NodeSoftware master eb9425de'
+# versionOfSoftware in the capabilities: the image and the deployed tree
+# have no .git, so docker/stamp-version.sh writes the NodeSoftware branch and
+# commit in NODESOFTWARE_VERSION, next to this file, before the build or the
+# deploy bundle. Without that file the NodeSoftware default stays (the commit
+# read with git, or 'unknown').
+try:
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           'NODESOFTWARE_VERSION'), encoding='utf-8') as _f:
+        NODESOFTWARE_VERSION = _f.readline().strip()[:200] or NODESOFTWARE_VERSION
+except OSError:
+    pass
 
 # The page for people at the root of the service (/tap/)
 NODE_TITLE = 'OA Cagliari PAH node (VAMDC)'
