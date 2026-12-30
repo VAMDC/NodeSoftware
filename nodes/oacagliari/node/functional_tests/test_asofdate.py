@@ -46,10 +46,18 @@ def expect_error(label, query):
 
 BASE = "select * where ((IonCharge = 2))"
 
-# 1. no AsOfDate vs AsOfDate in the future: same answer
+# 1. no AsOfDate vs AsOfDate today (the end of today is cut to now): same
+# answer; a date or a period that begins in the future is refused, so that
+# scheduled publications are not exported before their date
 now = summary(results(BASE)[0])
-fut = summary(results(BASE + " and AsOfDate = '2100-01-01'")[0])
-check("no AsOfDate == AsOfDate in the future", now[:2] == fut[:2], (now, fut))
+today = datetime.datetime.now(UTC).strftime("%Y-%m-%d")
+tod = summary(results(BASE + " and AsOfDate = '%s'" % today)[0])
+check("no AsOfDate == AsOfDate today", now[:2] == tod[:2], (now, tod))
+tod = summary(results(BASE + " and AsOfDate >= '2025-01-01' and AsOfDate <= '2100-01-01'")[0])
+check("no AsOfDate == period from the past to the future", now[:2] == tod[:2], (now, tod))
+expect_error("AsOfDate in the future", BASE + " and AsOfDate = '2100-01-01'")
+expect_error("period beginning in the future",
+             BASE + " and AsOfDate >= '2100-01-01' and AsOfDate <= '2100-02-01'")
 
 # 2. before the first insertion: nothing
 first = M.MolecularSpecies.objects.order_by("time_stamp").first().time_stamp

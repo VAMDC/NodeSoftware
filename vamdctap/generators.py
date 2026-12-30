@@ -256,7 +256,7 @@ def makeReferencedTextType(tagname,keyword,G):
     if value:
         return '%s<Value>%s</Value></%s>'%\
          (makePrimaryType(tagname,keyword,G),
-          value,
+          escape(str(value)),
           tagname)
     else:
         return ''
@@ -555,13 +555,13 @@ def XsamsSources(Sources, tap):
         authornames = makeiter( G('SourceAuthorName') )
         for authorname in authornames:
             if authorname:
-                yield '<Author><Name>%s</Name></Author>\n' % authorname
+                yield '<Author><Name>%s</Name></Author>\n' % escape(str(authorname))
 
         yield """</Authors>
 <Title>%s</Title>
 <Category>%s</Category>
-<Year>%s</Year>""" % ( G('SourceTitle'), G('SourceCategory'),
-                       G('SourceYear') )
+<Year>%s</Year>""" % ( escape(str(G('SourceTitle'))), escape(str(G('SourceCategory'))),
+                       escape(str(G('SourceYear'))) )
 
         yield makeOptionalTag('SourceName','SourceName',G)
         yield makeOptionalTag('Volume','SourceVolume',G)
@@ -929,13 +929,13 @@ def makeNormalMode(G):
 
         for i,x3 in enumerate(x3s):
             result.append('<Vector')
-            try: result.append(' ref="%s"'%vsrefs[i])
+            try: result.append(' ref="%s"'%attr(vsrefs[i]))
             except: pass
-            try: result.append(' x3="%s"'%x3)
+            try: result.append(' x3="%s"'%attr(x3))
             except: pass
-            try: result.append(' y3="%s"'%y3s[i])
+            try: result.append(' y3="%s"'%attr(y3s[i]))
             except: pass
-            try: result.append(' z3="%s"'%z3s[i])
+            try: result.append(' z3="%s"'%attr(z3s[i]))
             except: pass
             result.append('></Vector>')
 
@@ -952,13 +952,13 @@ def XsamsMCSBuild(Molecule):
     yield '<MolecularChemicalSpecies>\n'
     yield makeReferencedTextType('OrdinaryStructuralFormula','MoleculeOrdinaryStructuralFormula',G)
     yield '<StoichiometricFormula>%s</StoichiometricFormula>\n'\
-            % G("MoleculeStoichiometricFormula")
+            % escape(str(G("MoleculeStoichiometricFormula")))
     yield makeOptionalTag('IonCharge', 'MoleculeIonCharge', G)
     yield makeReferencedTextType('ChemicalName','MoleculeChemicalName',G)
     yield makeReferencedTextType('IUPACName','MoleculeIUPACName',G)
     yield makeOptionalTag('URLFigure','MoleculeURLFigure',G)
     yield makeOptionalTag('InChI','MoleculeInChI',G)
-    yield '<InChIKey>%s</InChIKey>\n' % G("MoleculeInChIKey")
+    yield '<InChIKey>%s</InChIKey>\n' % escape(str(G("MoleculeInChIKey")))
     yield makeReferencedTextType('CASRegistryNumber','MoleculeCASRegistryNumber',G)
     yield makeOptionalTag('CNPIGroup','MoleculeCNPIGroup',G)
     # optional in XSAMS: omitted rather than empty when the node has none

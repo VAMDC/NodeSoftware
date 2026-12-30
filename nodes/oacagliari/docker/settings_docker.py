@@ -106,6 +106,15 @@ MIRRORS = [u.strip() for u in os.environ.get('VAMDC_MIRRORS', '').split(',') if 
 # node and its mirror (VAMDC_QUERY_STORE=1 in their .env file), never on the
 # laptop. Requests without User-Agent are never notified.
 QUERY_STORE_ACTIVE = os.environ.get('VAMDC_QUERY_STORE', '0') == '1'
+# Time limit of the database work of one query (vamdctap/deadline.py), so that
+# a very heavy query is answered with an error instead of keeping a worker
+# busy without end: as the VALD node. 0 means no limit.
+QUERY_TIMEOUT = int(os.environ.get('VAMDC_QUERY_TIMEOUT', '280') or 0)
+# Public address of the TAP service of this copy (capabilities, self-Source,
+# Query Store), e.g. https://vamdc-pah.oa-cagliari.inaf.it/tap/: when set,
+# it is used instead of the Host header of the request, which a client
+# chooses (vamdctap.views.getBaseURL).
+DEPLOY_URL = os.environ.get('VAMDC_DEPLOY_URL', '') or None
 
 # Version of the node data/output (VOSI capabilities). The Query Store needs
 # it changed at every change of the data or of their XSAMS form.
