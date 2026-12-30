@@ -58,14 +58,14 @@ RETURNABLES = ({\
 'EnvironmentSpeciesRef': 'EnvSpecies.particle_ion_id()',
 
 
-#source
-'SourceTitle':'Source.escaped_title()',
+#source (plain text: vamdctap.generators escapes it for XML)
+'SourceTitle':'Source.title',
 'SourceAuthorName':'Source.escaped_authors_list()',
 'SourceCategory':'journal',
-'SourceName' : 'Source.journal.escaped_name()',
+'SourceName' : 'Source.journal.name',
 'SourceVolume' : 'Source.volume',
 'SourceYear' : 'Source.publication_year',
-'SourceURI': 'Source.escaped_ads_reference()',
+'SourceURI': 'Source.ads_reference',
 'SourceVolume' : 'Source.volume',
 'SourceID' : 'Source.id',
 
