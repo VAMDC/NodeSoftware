@@ -816,11 +816,9 @@ def parseComplexQuery(q):
         s.pagebegin = pagebegin.lstrip().rstrip()
         s.pageend = pageend.lstrip().rstrip()
         s.volume = volume.lstrip().rstrip()
-        s.sourcename = html_escape(sourcename)
+        # plain text: vamdctap.generators escapes the Source fields for XML
+        s.sourcename = sourcename
         s.category = category
-        s.titreXML = ''
-        if s.title is not None:
-            s.titleXML = html_escape(s.title.encode("utf8"))
 
 
     nsources = len(sources)
