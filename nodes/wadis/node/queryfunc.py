@@ -19,7 +19,6 @@ from django.db.models.query import EmptyQuerySet
 from vamdctap.sqlparse import sql2Q
 import other.verification.http
 from django.db.models import Q
-import html
 
 import models
 
@@ -47,12 +46,8 @@ def getSources(items):
 			#0000-9999
 			biblio.biblioyear = biblio.biblioyear if biblio.biblioyear > 1000 else 1000 + biblio.biblioyear
 			biblio.biblioTypeName = 'journal'
-			if biblio.biblioname:
-				biblio.biblioname = html.escape(biblio.biblioname)
-			if biblio.bibliodigest:
-				biblio.bibliodigest = html.escape(biblio.bibliodigest)
-			if biblio.biblioannotation:
-				biblio.biblioannotation = html.escape(biblio.biblioannotation)
+			# biblioname, bibliodigest and biblioannotation stay plain text:
+			# vamdctap.generators escapes the Source fields for XML
 
 			if biblio.bibliotype == 1:
 				if biblio.getThesisPattern().search(biblio.biblioname) is not None:
