@@ -117,7 +117,7 @@ RETURNABLES={\
 'SourcePageBegin':'Source.pagebegin',
 'SourcePageEnd':'Source.pageend',
 'SourceName':'Source.sourcename',
-'SourceTitle':'Source.titleXML',
+'SourceTitle':'Source.title',
 'SourceVolume':'Source.volume',
 'SourceYear':'Source.year',
 'SourceDOI':'Source.doi',
