@@ -35,6 +35,14 @@ How the node image is built:
   settings module is `settings`. Their comments name files of
   our stack (`qchitool-pah-dev-stack.yaml`, `secrets/...`): here these are
   `compose.example.yaml` and `vamdcsecrets.example.py`.
+- `versionOfSoftware` in `/tap/capabilities`: the image has no `.git`, so
+  before the build run `nodes/oacagliari/docker/stamp-version.sh` in the git
+  checkout of NodeSoftware. It writes `nodes/oacagliari/NODESOFTWARE_VERSION`
+  (e.g. `NodeSoftware gmulas/oacagliari-security 713c1875`, with `-dirty` if
+  tracked files differ from the commit), which the build copies with the
+  rest and `settings_docker.py` reads. With `-o FILE` it writes elsewhere,
+  e.g. into a tree to deploy. Without the file the node shows the
+  NodeSoftware default (`unknown` in an image).
 
 ## Configuration
 
